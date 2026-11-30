@@ -5,6 +5,7 @@
 #include "wsi/player.hpp"
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,6 +32,15 @@ struct StartOptions {
     std::optional<std::string> goal;
     /// Extra instructions appended to the default agent prompt.
     std::optional<std::string> instructions;
+    /// Send only `instructions`. The default prompt and the server prompt are left out.
+    bool own_instructions = false;
+    /// Ask the platform to keep this character's memory and relationships.
+    /// The local `done` list is left out of the view. This is not AgentServerOptions::memory.
+    bool memory = false;
+    /// How many game actions one turn may play, from 1 to 4. Omit it and the platform plays one.
+    std::optional<int> max_actions;
+    /// False tells the platform to drop its subgoal tools. The platform owns those tools.
+    bool subgoals = true;
     /// Character ID from the Players page. Required when connecting to the platform.
     /// One platform key covers every character in the game; this field chooses which one plays.
     std::optional<std::string> player_id;
@@ -119,11 +129,20 @@ class AgentHandle {
     const std::string& session_id() const;
 
     /// Grant this session one turn.
-    /// Returns what the agent did, or throws after a second failed action, a timeout, or a lost connection.
+    /// Returns what the agent did, or throws after a second failed action, a timeout, a lost connection,
+    /// or SessionEndedError when the platform has ended the session.
     TurnResult turn(const TurnOptions& options = {});
 
     /// Stop the remote agent for this session. The AgentServer stays up.
     void stop();
+
+    /// Tell the character about something that happened, without starting a turn.
+    /// Kept on the platform. Needs StartOptions::memory. Does nothing on an inline server.
+    void observe(const std::string& text, const std::string& about = {});
+
+    /// How the character feels about each person it knows, keyed by lower-case name.
+    /// The last copy remains after the platform ends the session.
+    std::map<std::string, Relationship> relationships() const;
 
     /// Subscribe to this session's action, retry, and failure events.
     Subscription on(EventListener listener);

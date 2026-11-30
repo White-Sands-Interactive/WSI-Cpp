@@ -57,4 +57,10 @@ class ConnectionLostError : public Error {
         : Error(message) {}
 };
 
+/// The platform ended the session. Start a new session to keep playing the character.
+class SessionEndedError : public Error {
+ public:
+    explicit SessionEndedError(const std::string& message = "The platform ended this session") : Error(message) {}
+};
+
 }  // namespace wsi
