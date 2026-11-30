@@ -16,7 +16,8 @@ class PlatformConnection {
     PlatformConnection(std::string url, std::string platform_key, Logger logger,
                        std::function<void(const Json&)> on_envelope, std::function<void()> on_disconnect,
                        std::function<void()> on_reconnect, std::function<void(std::exception_ptr)> on_error,
-                       std::function<std::vector<std::pair<std::string, std::string>>()> sessions);
+                       std::function<std::vector<std::pair<std::string, std::string>>()> sessions,
+                       std::function<void(const std::string& session_id, const std::string& message)> on_session_lost);
     ~PlatformConnection();
 
     PlatformConnection(const PlatformConnection&) = delete;
@@ -53,6 +54,7 @@ class PlatformConnection {
     std::function<void()> on_reconnect_;
     std::function<void(std::exception_ptr)> on_error_;
     std::function<std::vector<std::pair<std::string, std::string>>()> sessions_;
+    std::function<void(const std::string& session_id, const std::string& message)> on_session_lost_;
 
     struct State;
     std::unique_ptr<State> state_;

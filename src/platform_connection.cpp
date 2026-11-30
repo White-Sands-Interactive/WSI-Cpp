@@ -53,10 +53,12 @@ struct PlatformConnection::State {
     int reconnect_attempt = 0;
 };
 
-PlatformConnection::PlatformConnection(std::string url, std::string platform_key, Logger logger,
-                                       std::function<void(const Json&)> on_envelope, std::function<void()> on_disconnect,
-                                       std::function<void()> on_reconnect, std::function<void(std::exception_ptr)> on_error,
-                                       std::function<std::vector<std::pair<std::string, std::string>>()> sessions)
+PlatformConnection::PlatformConnection(
+    std::string url, std::string platform_key, Logger logger, std::function<void(const Json&)> on_envelope,
+    std::function<void()> on_disconnect, std::function<void()> on_reconnect,
+    std::function<void(std::exception_ptr)> on_error,
+    std::function<std::vector<std::pair<std::string, std::string>>()> sessions,
+    std::function<void(const std::string& session_id, const std::string& message)> on_session_lost)
     : url_(std::move(url)),
       platform_key_(std::move(platform_key)),
       client_id_(uuid_v4()),
@@ -66,6 +68,7 @@ PlatformConnection::PlatformConnection(std::string url, std::string platform_key
       on_reconnect_(std::move(on_reconnect)),
       on_error_(std::move(on_error)),
       sessions_(std::move(sessions)),
+      on_session_lost_(std::move(on_session_lost)),
       state_(std::make_unique<State>()) {}
 
 PlatformConnection::~PlatformConnection() { close(); }
@@ -300,14 +303,23 @@ void PlatformConnection::dispatch(const Json& envelope) {
         return;
     }
     const std::string session_id = envelope.value("sessionId", "");
+    // Seed relationships before start() wakes, so a later event cannot be overwritten by the ack.
+    if (type == "session_started" && !session_id.empty()) {
+        if (on_envelope_) on_envelope_(envelope);
+        settle(key_for(session_id, "start"), &envelope, nullptr);
+        return;
+    }
+    // The platform no longer has this session. End it and keep resuming the others.
+    if (type == "resume_err" && !session_id.empty()) {
+        if (on_session_lost_) on_session_lost_(session_id, envelope.value("message", ""));
+        settle(key_for(session_id, "resume"), &envelope, nullptr);
+        return;
+    }
     if (!session_id.empty()) {
-        if (type == "session_started" || type == "session_stopped") {
-            settle(key_for(session_id, type == "session_started" ? "start" : "stop"), &envelope, nullptr);
+        if (type == "session_stopped") {
+            settle(key_for(session_id, "stop"), &envelope, nullptr);
         } else if (type == "session_resumed") {
             settle(key_for(session_id, "resume"), &envelope, nullptr);
-        } else if (type == "resume_err") {
-            settle(key_for(session_id, "resume"), nullptr,
-                   std::make_exception_ptr(ConnectionLostError(envelope.value("message", "resume failed"))));
         }
     }
     if (on_envelope_) on_envelope_(envelope);

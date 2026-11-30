@@ -150,8 +150,9 @@ The default timeout is 60 seconds. Pass `signal` to abort the wait. Call `signal
 | `TurnFailedError` | The action and the retry both failed. `error.attempts()` lists both calls |
 | `TurnTimeoutError` | The platform did not finish within `timeout_ms` |
 | `ConnectionLostError` | The socket dropped and the session could not be resumed |
+| `SessionEndedError` | The platform ended the session. The turn in flight and every later `turn()` throw it. Start a new session to keep playing. A local `stop()` is not this error |
 
-The SDK reconnects with backoff. A disconnected session can be resumed for 30 seconds.
+The SDK reconnects with backoff. A disconnected session can be resumed for 30 seconds. If the platform refuses that resume, or sends `session_stopped` while the session is still open, the turn in flight and every later `turn()` throw `SessionEndedError` and listeners receive `sessionEnded`. A refused resume ends that session only. The connection stays up and does not open another socket for it.
 
 ### Several characters
 
@@ -177,6 +178,9 @@ The game decides whose turn it is by calling `turn()` on that handle.
 | `subgoal` | `session_id`, `action`, `args`, and `error` when the call was rejected. `args` includes `id` when the platform assigned or received one |
 | `retry` | `session_id`, `action`, `args`, `error` |
 | `turnFailed` | `session_id`, `error`, and `action` / `args` when the retry was a real tool |
+| `memory` | `session_id`, `about`, `note`. The platform sends this when platform memory is on. An error on the wire is ignored |
+| `relationship` | `session_id`, `about`, `affinity`, `label`, `change`, `because`. An error on the wire is ignored |
+| `sessionEnded` | `session_id` and `error`, the raw platform text. Empty when the platform sent none |
 | `disconnected` | none. No `session_id` |
 | `reconnected` | none. No `session_id` |
 
@@ -204,11 +208,17 @@ A refused call is `{ "ok": false, "error": "..." }`. A new `start()` has an empt
 wsi::AgentServer agents(wsi::AgentServerOptions{.memory_path = "saves/agents.sqlite"});
 ```
 
-`AgentServerOptions{.memory = false}` turns the log off. The view then has no `done` field.
+`AgentServerOptions{.memory = false}` turns the local file off. The view then has no `done` field.
+
+`StartOptions{.memory = true}` is a different switch. It asks the platform to keep this character's memory and relationships, including across sessions. The local `done` list is left out of the view even when the file is on. `handle.observe(text, about)` records an event without a turn. It does nothing unless the session was started with platform memory, and it does nothing against the offline loop. `handle.relationships()` returns how the character feels about each person, keyed by lower-case name. `session_started` fills that map, and a `relationship` event updates one entry. The last copy remains after the platform ends the session.
 
 ### Goal and instructions
 
-`goal` is added to the model prompt for that character. `instructions` on `start()` is appended to the default prompt. `instructions` on `AgentServer` replaces the default prompt for every character on that server.
+`goal` is added to the model prompt for that character. `instructions` on `start()` is appended to the default prompt. `instructions` on `AgentServer` replaces the default prompt for every character on that server. `own_instructions = true` sends only the `instructions` passed to that `start()`. The default prompt and the server prompt are left out.
+
+`max_actions` is how many game actions one turn may play: 1, 2, 3, or 4. Leave it unset and the platform plays one. Any other value throws before the socket opens. The SDK does not play the extra actions. When the platform sends `steps`, `TurnResult::steps` lists each game action. A subgoal call is not a step. When `steps` is absent, the field is empty.
+
+`subgoals = false` tells the platform to drop `add_subgoal`, `update_subgoal`, and `complete_subgoal`. The platform owns those tools. The SDK only forwards the flag on the live `start_session` and emits a `subgoal` event when the platform reports one. The offline loop still runs its own board so a test can see subgoals without a socket. That board is not this flag.
 
 ### Testing without a platform
 

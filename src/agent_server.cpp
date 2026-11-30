@@ -8,6 +8,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -80,7 +81,9 @@ std::string require_player_id(const std::optional<std::string>& raw, bool requir
     return id;
 }
 
-std::string join_instructions(const std::optional<std::string>& server, const std::optional<std::string>& start) {
+std::string join_instructions(const std::optional<std::string>& server, const std::optional<std::string>& start,
+                              bool own) {
+    if (own) return start && !start->empty() ? *start : "";
     const std::string base = server ? *server : default_agent_instructions();
     std::string joined;
     if (!base.empty()) joined = base;
@@ -89,6 +92,55 @@ std::string join_instructions(const std::optional<std::string>& server, const st
         joined += *start;
     }
     return joined;
+}
+
+std::string lower_ascii(std::string value) {
+    for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return value;
+}
+
+std::string arg_string(const Json& args, const char* key) {
+    if (!args.is_object() || !args.contains(key) || !args.at(key).is_string()) return "";
+    return args.at(key).get<std::string>();
+}
+
+std::string arg_string_or(const Json& args, const char* key, const std::string& fallback) {
+    if (!args.is_object() || !args.contains(key) || !args.at(key).is_string()) return fallback;
+    return args.at(key).get<std::string>();
+}
+
+int arg_int(const Json& args, const char* key) {
+    if (!args.is_object() || !args.contains(key) || !args.at(key).is_number()) return 0;
+    return static_cast<int>(args.at(key).get<double>());
+}
+
+bool event_has_error(const Json& envelope) {
+    if (!envelope.contains("error") || envelope.at("error").is_null()) return false;
+    if (envelope.at("error").is_string()) return !envelope.at("error").get<std::string>().empty();
+    if (envelope.at("error").is_boolean()) return envelope.at("error").get<bool>();
+    if (envelope.at("error").is_number()) return envelope.at("error").get<double>() != 0;
+    return true;
+}
+
+struct RelationshipBook {
+    mutable std::mutex mu;
+    std::map<std::string, Relationship> entries;
+};
+
+void remember_relationship(const std::shared_ptr<RelationshipBook>& book, Relationship relationship) {
+    if (!book) return;
+    const std::string key = lower_ascii(relationship.about);
+    std::lock_guard lock(book->mu);
+    book->entries[key] = std::move(relationship);
+}
+
+Relationship relationship_from_ack(const Json& item) {
+    Relationship relationship;
+    relationship.about = item.value("about", "");
+    relationship.affinity = arg_int(item, "affinity");
+    relationship.label = item.value("label", "");
+    if (item.contains("note") && item.at("note").is_string()) relationship.note = item.at("note").get<std::string>();
+    return relationship;
 }
 
 TurnReport turn_report_from_wire(const Json& data) {
@@ -116,6 +168,19 @@ TurnReport turn_report_from_wire(const Json& data) {
         report.usage = usage;
     }
     report.connection_lost = data.value("connectionLost", false);
+    if (data.contains("steps") && data.at("steps").is_array()) {
+        std::vector<Step> steps;
+        for (const auto& item : data.at("steps")) {
+            if (!item.is_object()) continue;
+            Step step;
+            step.action = item.value("action", "");
+            if (item.contains("args") && item.at("args").is_object()) step.args = item.at("args");
+            if (item.contains("result")) step.result = item.at("result");
+            if (item.contains("error") && item.at("error").is_string()) step.error = item.at("error").get<std::string>();
+            steps.push_back(std::move(step));
+        }
+        report.steps = std::move(steps);
+    }
     return report;
 }
 
@@ -147,6 +212,21 @@ AgentEvent event_from_wire(const Json& envelope) {
             !envelope.at("error").get<std::string>().empty()) {
             event.error = envelope.at("error").get<std::string>();
         }
+        return event;
+    }
+    if (name == "memory") {
+        event.type = "memory";
+        event.about = arg_string(args, "about");
+        event.note = arg_string(args, "note");
+        return event;
+    }
+    if (name == "relationship") {
+        event.type = "relationship";
+        event.about = arg_string(args, "about");
+        event.affinity = arg_int(args, "affinity");
+        event.label = arg_string_or(args, "label", "stranger");
+        event.change = arg_int(args, "change");
+        event.because = arg_string(args, "because");
         return event;
     }
     event.type = "turnFailed";
@@ -221,6 +301,8 @@ struct AgentServer::State : std::enable_shared_from_this<State> {
         std::mutex listener_mu;
         int next_listener = 1;
         std::vector<std::pair<int, EventListener>> listeners;
+        bool platform_memory = false;
+        std::shared_ptr<RelationshipBook> relationships;
     };
 
     std::string key;
@@ -235,6 +317,7 @@ struct AgentServer::State : std::enable_shared_from_this<State> {
     std::shared_ptr<SessionMemory> memory;
     std::mutex mu;
     std::unordered_map<std::string, std::shared_ptr<Session>> sessions;
+    std::unordered_map<std::string, std::string> ended;
     int next_listener = 1;
     std::vector<std::pair<int, EventListener>> listeners;
     bool started = false;
@@ -243,6 +326,7 @@ struct AgentServer::State : std::enable_shared_from_this<State> {
     void ensure_connected();
     void emit(const AgentEvent& event);
     void stop_session(const std::string& session_id);
+    void end_session(const std::string& session_id, const std::string& raw_error);
     std::shared_ptr<SessionMemory> action_memory();
     void on_envelope(const Json& envelope);
     void on_connection_error(std::exception_ptr error);
@@ -252,6 +336,8 @@ struct AgentServer::State : std::enable_shared_from_this<State> {
 struct AgentHandle::Access {
     std::weak_ptr<AgentServer::State> server;
     std::string session_id;
+    bool platform_memory = false;
+    std::shared_ptr<RelationshipBook> relationships;
 };
 
 void AgentServer::State::ensure_connected() {
@@ -262,10 +348,19 @@ void AgentServer::State::ensure_connected() {
     auto self = shared_from_this();
     auto next = std::make_shared<PlatformConnection>(
         url, key, logger, [self](const Json& envelope) { self->on_envelope(envelope); },
-        [self] { self->emit(AgentEvent{"disconnected", std::nullopt, std::nullopt, std::nullopt, std::nullopt}); },
-        [self] { self->emit(AgentEvent{"reconnected", std::nullopt, std::nullopt, std::nullopt, std::nullopt}); },
+        [self] {
+            AgentEvent event;
+            event.type = "disconnected";
+            self->emit(event);
+        },
+        [self] {
+            AgentEvent event;
+            event.type = "reconnected";
+            self->emit(event);
+        },
         [self](std::exception_ptr error) { self->on_connection_error(std::move(error)); },
-        [self] { return self->resumable(); });
+        [self] { return self->resumable(); },
+        [self](const std::string& session_id, const std::string& message) { self->end_session(session_id, message); });
     {
         std::lock_guard lock(mu);
         connection = next;
@@ -326,6 +421,50 @@ void AgentServer::State::stop_session(const std::string& session_id) {
     if (store) store->forget(session_id);
 }
 
+void AgentServer::State::end_session(const std::string& session_id, const std::string& raw_error) {
+    std::shared_ptr<Session> session;
+    std::string message;
+    {
+        std::lock_guard lock(mu);
+        auto found = sessions.find(session_id);
+        if (found == sessions.end()) return;
+        session = found->second;
+        sessions.erase(found);
+        message = raw_error.empty() ? "The platform ended this session"
+                                     : "The platform ended this session: " + raw_error;
+        ended[session_id] = message;
+    }
+    log_line(logger, "warn", session->name + ": " + message);
+    AgentEvent event;
+    event.type = "sessionEnded";
+    event.session_id = session_id;
+    event.error = raw_error;
+    std::vector<EventListener> server_listeners;
+    {
+        std::lock_guard lock(mu);
+        for (const auto& [id, listener] : listeners) server_listeners.push_back(listener);
+    }
+    for (const auto& listener : server_listeners) listener(event);
+    std::vector<EventListener> session_listeners;
+    {
+        std::lock_guard lock(session->listener_mu);
+        for (const auto& [id, listener] : session->listeners) session_listeners.push_back(listener);
+    }
+    for (const auto& listener : session_listeners) listener(event);
+    session->gate->fail_turn(std::make_exception_ptr(SessionEndedError(message)));
+    session->gate->reset();
+    try {
+        session->server->close();
+    } catch (...) {
+    }
+    std::shared_ptr<SessionMemory> store;
+    {
+        std::lock_guard lock(mu);
+        store = memory;
+    }
+    if (store) store->forget(session_id);
+}
+
 std::shared_ptr<SessionMemory> AgentServer::State::action_memory() {
     if (!memory_enabled) return nullptr;
     std::lock_guard lock(mu);
@@ -353,8 +492,34 @@ void AgentServer::State::on_envelope(const Json& envelope) {
         if (session) session->gate->complete_turn(turn_report_from_wire(envelope));
         return;
     }
+    if (type == "session_started") {
+        if (session && envelope.contains("relationships") && envelope.at("relationships").is_array()) {
+            for (const auto& item : envelope.at("relationships")) {
+                if (!item.is_object()) continue;
+                remember_relationship(session->relationships, relationship_from_ack(item));
+            }
+        }
+        return;
+    }
+    if (type == "session_stopped") {
+        std::string raw;
+        if (envelope.contains("error") && envelope.at("error").is_string()) raw = envelope.at("error").get<std::string>();
+        end_session(session_id, raw);
+        return;
+    }
     if (type == "session_event") {
-        emit(event_from_wire(envelope));
+        const std::string name = envelope.value("event", "");
+        if ((name == "memory" || name == "relationship") && event_has_error(envelope)) return;
+        AgentEvent event = event_from_wire(envelope);
+        if (event.type == "relationship" && session) {
+            Relationship relationship;
+            relationship.about = event.about.value_or("");
+            relationship.affinity = event.affinity.value_or(0);
+            relationship.label = event.label.value_or("stranger");
+            relationship.note = event.because.value_or("");
+            remember_relationship(session->relationships, std::move(relationship));
+        }
+        emit(event);
         return;
     }
     if (type == "error") log_line(logger, "error", envelope.value("message", ""));
@@ -429,6 +594,9 @@ AgentServer& AgentServer::operator=(AgentServer&& other) noexcept {
 
 AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
     if (!state_) throw std::runtime_error("AgentServer is closed");
+    if (options.max_actions && (*options.max_actions < 1 || *options.max_actions > 4)) {
+        throw std::runtime_error("maxActions must be from 1 to 4");
+    }
     state_->ensure_connected();
     const std::string player_id = require_player_id(options.player_id, state_->inline_platform == nullptr);
     ReflectedPlayer reflected = player.reflect();
@@ -438,8 +606,10 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
     std::string player_name = options.name.value_or(player.type_name());
     if (player_name.empty()) player_name = "player";
     std::shared_ptr<detail::SessionActionLog> actions;
-    if (auto memory = state_->action_memory()) {
-        actions = std::make_shared<detail::SessionActionLog>(std::move(memory), session_id, player_name);
+    if (!options.memory) {
+        if (auto memory = state_->action_memory()) {
+            actions = std::make_shared<detail::SessionActionLog>(std::move(memory), session_id, player_name);
+        }
     }
     const Json tools = reflected.tools;
     auto server = std::make_shared<detail::SessionMcpServer>(std::move(reflected), gate, "agent-player:" + player_name,
@@ -450,7 +620,9 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
     session->name = player_name;
     session->gate = gate;
     session->server = server;
-    const std::string prompt = join_instructions(state_->instructions, options.instructions);
+    session->platform_memory = options.memory;
+    session->relationships = std::make_shared<RelationshipBook>();
+    const std::string prompt = join_instructions(state_->instructions, options.instructions, options.own_instructions);
 
     if (state_->inline_platform) {
         auto [server_transport, client_transport] = detail::InMemoryTransport::create_linked_pair();
@@ -493,6 +665,9 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
                              {"name", player_name},     {"tools", tools},           {"instructions", prompt},
                              {"playerId", player_id}};
             if (options.goal && !options.goal->empty()) body["goal"] = *options.goal;
+            if (options.memory) body["memory"] = true;
+            if (options.max_actions) body["maxActions"] = *options.max_actions;
+            if (!options.subgoals) body["subgoals"] = false;
             state_->connection->send(body);
             state_->connection->wait(session_id, "start");
         } catch (...) {
@@ -506,6 +681,8 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
     handle.state_ = std::make_shared<AgentHandle::Access>();
     handle.state_->server = state_;
     handle.state_->session_id = session_id;
+    handle.state_->platform_memory = options.memory;
+    handle.state_->relationships = session->relationships;
     return handle;
 }
 
@@ -585,7 +762,11 @@ TurnResult AgentHandle::turn(const TurnOptions& options) {
     {
         std::lock_guard lock(server->mu);
         auto found = server->sessions.find(session_id_);
-        if (found == server->sessions.end()) throw std::runtime_error("Unknown session " + session_id_);
+        if (found == server->sessions.end()) {
+            auto ended = server->ended.find(session_id_);
+            if (ended != server->ended.end()) throw SessionEndedError(ended->second);
+            throw std::runtime_error("Unknown session " + session_id_);
+        }
         session = found->second;
     }
     const int timeout = options.timeout_ms.value_or(server->turn_timeout_ms.value_or(kDefaultTurnTimeoutMs));
@@ -602,7 +783,33 @@ TurnResult AgentHandle::turn(const TurnOptions& options) {
     result.result = report.result.value_or(Json(nullptr));
     result.attempts = report.attempts == 0 ? 1 : report.attempts;
     result.usage = report.usage.value_or(TokenUsage{});
+    if (report.steps) result.steps = report.steps;
     return result;
+}
+
+void AgentHandle::observe(const std::string& text, const std::string& about) {
+    if (!state_ || text.empty() || !state_->platform_memory) return;
+    auto server = state_->server.lock();
+    if (!server) return;
+    std::shared_ptr<PlatformConnection> connection;
+    {
+        std::lock_guard lock(server->mu);
+        if (server->sessions.find(session_id_) == server->sessions.end()) return;
+        connection = server->connection;
+    }
+    if (!connection) return;
+    try {
+        Json body = Json{{"type", "observe"}, {"sessionId", session_id_}, {"text", text}};
+        if (!about.empty()) body["about"] = about;
+        connection->send(body);
+    } catch (...) {
+    }
+}
+
+std::map<std::string, Relationship> AgentHandle::relationships() const {
+    if (!state_ || !state_->relationships) return {};
+    std::lock_guard lock(state_->relationships->mu);
+    return state_->relationships->entries;
 }
 
 void AgentHandle::stop() {

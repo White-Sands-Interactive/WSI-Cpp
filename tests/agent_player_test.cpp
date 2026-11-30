@@ -220,9 +220,27 @@ class FakePlatform {
                                             .dump());
                     }
                 } else if (kind == "start_session") {
-                    conn->send_text(wsi::Json{{"type", "session_started"}, {"sessionId", envelope.at("sessionId")}}.dump());
+                    wsi::Json reply{{"type", "session_started"}, {"sessionId", envelope.at("sessionId")}};
+                    {
+                        std::lock_guard lock(mu_);
+                        if (relationships_.is_array()) reply["relationships"] = relationships_;
+                    }
+                    conn->send_text(reply.dump());
                 } else if (kind == "resume_session") {
-                    conn->send_text(wsi::Json{{"type", "session_resumed"}, {"sessionId", envelope.at("sessionId")}}.dump());
+                    bool forget = false;
+                    {
+                        std::lock_guard lock(mu_);
+                        forget = forget_sessions_;
+                    }
+                    if (forget) {
+                        conn->send_text(wsi::Json{{"type", "resume_err"},
+                                                  {"sessionId", envelope.at("sessionId")},
+                                                  {"message", "Session cannot be resumed"}}
+                                            .dump());
+                    } else {
+                        conn->send_text(
+                            wsi::Json{{"type", "session_resumed"}, {"sessionId", envelope.at("sessionId")}}.dump());
+                    }
                 } else if (kind == "stop_session") {
                     conn->send_text(wsi::Json{{"type", "session_stopped"}, {"sessionId", envelope.at("sessionId")}}.dump());
                 } else if (kind == "ping") {
@@ -260,8 +278,20 @@ class FakePlatform {
         return sockets_.size();
     }
 
+    void set_relationships(wsi::Json relationships) {
+        std::lock_guard lock(mu_);
+        relationships_ = std::move(relationships);
+    }
+
+    void forget_sessions() {
+        std::lock_guard lock(mu_);
+        forget_sessions_ = true;
+    }
+
  private:
     wsi::Json hello_err_;
+    wsi::Json relationships_;
+    bool forget_sessions_ = false;
     mutable std::mutex mu_;
     std::vector<wsi::Json> received_;
     std::vector<std::shared_ptr<wsi::net::WsConnection>> sockets_;
@@ -1044,6 +1074,457 @@ int main() {
             CHECK(result.usage.completion_tokens == 2);
             agents.close();
         }
+    });
+
+    test("own instructions replace the default prompt", [] {
+        auto recording = std::make_shared<Recording>();
+        wsi::AgentServer agents(wsi::AgentServerOptions{.inline_platform = recording, .memory = false});
+        TinyWorld world;
+        agents.start(world, wsi::StartOptions{.instructions = "Stay calm.", .own_instructions = true});
+        CHECK(recording->instructions == "Stay calm.");
+        agents.close();
+    });
+
+    test("platform memory omits the local done list", [] {
+        std::vector<std::string> views;
+        wsi::AgentServer agents(wsi::AgentServerOptions{
+            .inline_platform = wsi::testing::create_test_platform(std::make_shared<ViewModel>(
+                views, std::vector<wsi::testing::ToolCall>{wsi::testing::call("move", wsi::Json{{"dx", 1}})})),
+            .memory = true,
+        });
+        TinyWorld world;
+        auto agent = agents.start(world, wsi::StartOptions{.name = "Ada", .memory = true});
+        agent.observe("Alex walked up.", "Alex");
+        agent.turn();
+        CHECK(!view_from_prompt(views.at(0)).contains("done"));
+        CHECK(agent.relationships().empty());
+        agents.close();
+    });
+
+    test("the live start session carries memory, maxActions, and subgoals", [] {
+        const auto id = std::string("3f6c2d1e-8b7a-4c5d-9e0f-1a2b3c4d5e6f");
+        {
+            FakePlatform platform;
+            wsi::AgentServer agents(wsi::AgentServerOptions{
+                .platform_key = "pk_test",
+                .memory = false,
+                .platform_url = platform.url(),
+            });
+            Pawn pawn;
+            auto agent = agents.start(pawn, wsi::StartOptions{.player_id = id});
+            wsi::Json started;
+            for (const auto& item : platform.received()) {
+                if (item.value("type", "") == "start_session") started = item;
+            }
+            CHECK(started.is_object());
+            CHECK(!started.contains("memory"));
+            CHECK(!started.contains("maxActions"));
+            CHECK(!started.contains("subgoals"));
+            agent.stop();
+            agents.close();
+        }
+        {
+            FakePlatform platform;
+            wsi::AgentServer agents(wsi::AgentServerOptions{
+                .platform_key = "pk_test",
+                .memory = false,
+                .platform_url = platform.url(),
+            });
+            Pawn pawn;
+            auto agent = agents.start(pawn, wsi::StartOptions{
+                                                .player_id = id,
+                                                .memory = true,
+                                                .max_actions = 3,
+                                                .subgoals = false,
+                                            });
+            wsi::Json started;
+            for (const auto& item : platform.received()) {
+                if (item.value("type", "") == "start_session") started = item;
+            }
+            CHECK(started.at("memory") == true);
+            CHECK(started.at("maxActions") == 3);
+            CHECK(started.at("subgoals") == false);
+            agent.observe("Alex walked up.", "Alex");
+            agent.observe("");
+            wait_until([&] {
+                for (const auto& item : platform.received()) {
+                    if (item.value("type", "") == "observe") return true;
+                }
+                return false;
+            });
+            int observes = 0;
+            for (const auto& item : platform.received()) {
+                if (item.value("type", "") != "observe") continue;
+                CHECK(item.at("sessionId") == agent.session_id());
+                CHECK(item.at("text") == "Alex walked up.");
+                CHECK(item.at("about") == "Alex");
+                ++observes;
+            }
+            CHECK(observes == 1);
+            agent.stop();
+            agents.close();
+        }
+        for (const int bad : {0, 5}) {
+            FakePlatform platform;
+            wsi::AgentServer agents(wsi::AgentServerOptions{
+                .platform_key = "pk_test",
+                .memory = false,
+                .platform_url = platform.url(),
+            });
+            Pawn pawn;
+            bool threw = false;
+            try {
+                agents.start(pawn, wsi::StartOptions{.player_id = id, .max_actions = bad});
+            } catch (const std::runtime_error& error) {
+                threw = std::string(error.what()) == "maxActions must be from 1 to 4";
+            }
+            CHECK(threw);
+            for (const auto& item : platform.received()) {
+                CHECK(item.value("type", "") != "start_session");
+            }
+            agents.close();
+        }
+    });
+
+    test("platform memory keeps relationships and emits memory events", [] {
+        const auto id = std::string("3f6c2d1e-8b7a-4c5d-9e0f-1a2b3c4d5e6f");
+        FakePlatform platform;
+        platform.set_relationships(wsi::Json::parse(
+            R"([{"about":"Alex","affinity":12,"label":"friend","note":"helped"}])"));
+        std::vector<wsi::AgentEvent> events;
+        std::mutex events_mu;
+        wsi::AgentServer agents(wsi::AgentServerOptions{
+            .platform_key = "pk_test",
+            .on_event = [&](const wsi::AgentEvent& event) {
+                std::lock_guard lock(events_mu);
+                events.push_back(event);
+            },
+            .memory = false,
+            .platform_url = platform.url(),
+        });
+        Pawn pawn;
+        auto agent = agents.start(pawn, wsi::StartOptions{.player_id = id, .memory = true});
+        const auto initial = agent.relationships();
+        CHECK(initial.at("alex").about == "Alex");
+        CHECK(initial.at("alex").affinity == 12);
+        CHECK(initial.at("alex").label == "friend");
+        CHECK(initial.at("alex").note == "helped");
+        platform.send_latest(wsi::Json{{"type", "session_event"},
+                                       {"sessionId", agent.session_id()},
+                                       {"event", "memory"},
+                                       {"error", "rejected"},
+                                       {"args", wsi::Json{{"about", "gate"}, {"note", "no"}}}}
+                                 .dump());
+        platform.send_latest(wsi::Json{{"type", "session_event"},
+                                       {"sessionId", agent.session_id()},
+                                       {"event", "memory"},
+                                       {"args", wsi::Json{{"about", "gate"}, {"note", "stuck"}}}}
+                                 .dump());
+        platform.send_latest(wsi::Json{{"type", "session_event"},
+                                       {"sessionId", agent.session_id()},
+                                       {"event", "relationship"},
+                                       {"args", wsi::Json{{"about", "Alex"},
+                                                          {"affinity", 4},
+                                                          {"label", "wary"},
+                                                          {"change", -8},
+                                                          {"because", "left"}}}}
+                                 .dump());
+        wait_until([&] {
+            const auto feelings = agent.relationships();
+            const auto found = feelings.find("alex");
+            return found != feelings.end() && found->second.affinity == 4;
+        });
+        CHECK(agent.relationships().at("alex").label == "wary");
+        CHECK(agent.relationships().at("alex").note == "left");
+        bool saw_memory = false;
+        bool saw_relationship = false;
+        bool saw_failure = false;
+        {
+            std::lock_guard lock(events_mu);
+            for (const auto& event : events) {
+                if (event.type == "turnFailed") saw_failure = true;
+                if (event.type == "memory") {
+                    saw_memory = event.about == "gate" && event.note == "stuck" && event.session_id == agent.session_id();
+                }
+                if (event.type == "relationship") {
+                    saw_relationship = event.about == "Alex" && event.affinity == 4 && event.label == "wary" &&
+                                       event.change == -8 && event.because == "left";
+                }
+            }
+        }
+        CHECK(saw_memory);
+        CHECK(saw_relationship);
+        CHECK(!saw_failure);
+        platform.send_latest(wsi::Json{{"type", "session_stopped"},
+                                       {"sessionId", agent.session_id()},
+                                       {"error", "model request failed (503)"}}
+                                 .dump());
+        wait_until([&] {
+            std::lock_guard lock(events_mu);
+            for (const auto& event : events) {
+                if (event.type == "sessionEnded") return true;
+            }
+            return false;
+        });
+        CHECK(agent.relationships().at("alex").affinity == 4);
+        const auto before = platform.received().size();
+        agent.observe("too late", "Alex");
+        CHECK(platform.received().size() == before);
+        agents.close();
+    });
+
+    test("turn results copy steps when the platform sends them", [] {
+        const auto id = std::string("3f6c2d1e-8b7a-4c5d-9e0f-1a2b3c4d5e6f");
+        FakePlatform platform;
+        wsi::AgentServer agents(wsi::AgentServerOptions{
+            .platform_key = "pk_test",
+            .memory = false,
+            .platform_url = platform.url(),
+        });
+        Pawn pawn;
+        auto agent = agents.start(pawn, wsi::StartOptions{.player_id = id});
+        auto play = [&](const wsi::Json& result_message) {
+            wsi::TurnResult result;
+            std::exception_ptr error;
+            std::thread turning([&] {
+                try {
+                    result = agent.turn(wsi::TurnOptions{.timeout_ms = 5000});
+                } catch (...) {
+                    error = std::current_exception();
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            platform.send_latest(result_message.dump());
+            turning.join();
+            if (error) std::rethrow_exception(error);
+            return result;
+        };
+        const auto with_steps = play(wsi::Json{{"type", "turn_result"},
+                                               {"sessionId", agent.session_id()},
+                                               {"ok", true},
+                                               {"action", "move"},
+                                               {"args", wsi::Json{{"dx", 1}}},
+                                               {"result", wsi::Json{{"dx", 1}}},
+                                               {"attempts", 1},
+                                               {"usage", wsi::Json{{"promptTokens", 3}, {"completionTokens", 2}}},
+                                               {"steps", wsi::Json::parse(R"([
+                                                   {"action":"move","args":{"dx":1},"result":{"dx":1}},
+                                                   {"action":"chop","args":{},"error":"missed"}
+                                               ])")}});
+        CHECK(with_steps.action == "move");
+        CHECK(with_steps.steps.has_value());
+        CHECK(with_steps.steps->size() == 2);
+        CHECK(with_steps.steps->at(0).action == "move");
+        CHECK(with_steps.steps->at(0).args == wsi::Json{{"dx", 1}});
+        CHECK(with_steps.steps->at(0).result == wsi::Json{{"dx", 1}});
+        CHECK(!with_steps.steps->at(0).error.has_value());
+        CHECK(with_steps.steps->at(1).action == "chop");
+        CHECK(with_steps.steps->at(1).error == "missed");
+        const auto plain = play(wsi::Json{{"type", "turn_result"},
+                                          {"sessionId", agent.session_id()},
+                                          {"ok", true},
+                                          {"action", "move"},
+                                          {"args", wsi::Json{{"dx", 2}}},
+                                          {"result", wsi::Json{{"dx", 2}}},
+                                          {"attempts", 1},
+                                          {"usage", wsi::Json{{"promptTokens", 1}, {"completionTokens", 1}}}});
+        CHECK(plain.action == "move");
+        CHECK(!plain.steps.has_value());
+        agents.close();
+    });
+
+    test("the platform ending a session fails this turn and the next", [] {
+        const auto id = std::string("3f6c2d1e-8b7a-4c5d-9e0f-1a2b3c4d5e6f");
+        FakePlatform platform;
+        std::vector<wsi::AgentEvent> events;
+        std::mutex events_mu;
+        wsi::AgentServer agents(wsi::AgentServerOptions{
+            .platform_key = "pk_test",
+            .on_event = [&](const wsi::AgentEvent& event) {
+                std::lock_guard lock(events_mu);
+                events.push_back(event);
+            },
+            .memory = false,
+            .platform_url = platform.url(),
+        });
+        Pawn pawn;
+        auto agent = agents.start(pawn, wsi::StartOptions{.player_id = id});
+        std::exception_ptr error;
+        std::thread turning([&] {
+            try {
+                agent.turn(wsi::TurnOptions{.timeout_ms = 5000});
+            } catch (...) {
+                error = std::current_exception();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        platform.send_latest(wsi::Json{{"type", "session_stopped"},
+                                       {"sessionId", agent.session_id()},
+                                       {"error", "model request failed (503)"}}
+                                 .dump());
+        turning.join();
+        CHECK(static_cast<bool>(error));
+        try {
+            std::rethrow_exception(error);
+        } catch (const wsi::SessionEndedError& ended) {
+            CHECK(std::string(ended.what()).find("model request failed (503)") != std::string::npos);
+        }
+        bool saw = false;
+        {
+            std::lock_guard lock(events_mu);
+            for (const auto& event : events) {
+                if (event.type != "sessionEnded") continue;
+                CHECK(event.session_id == agent.session_id());
+                CHECK(event.error == "model request failed (503)");
+                saw = true;
+            }
+        }
+        CHECK(saw);
+        const auto started = std::chrono::steady_clock::now();
+        bool again = false;
+        try {
+            agent.turn(wsi::TurnOptions{.timeout_ms = 5000});
+        } catch (const wsi::SessionEndedError& ended) {
+            again = std::string(ended.what()) == "The platform ended this session: model request failed (503)";
+        }
+        CHECK(again);
+        CHECK(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1000));
+        auto next = agents.start(pawn, wsi::StartOptions{.player_id = id});
+        wsi::TurnResult result;
+        std::exception_ptr next_error;
+        std::thread replaying([&] {
+            try {
+                result = next.turn(wsi::TurnOptions{.timeout_ms = 5000});
+            } catch (...) {
+                next_error = std::current_exception();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        platform.send_latest(wsi::Json{{"type", "turn_result"},
+                                       {"sessionId", next.session_id()},
+                                       {"ok", true},
+                                       {"action", "move"},
+                                       {"args", wsi::Json{{"dx", 1}}},
+                                       {"result", wsi::Json{{"dx", 1}}},
+                                       {"attempts", 1},
+                                       {"usage", wsi::Json{{"promptTokens", 1}, {"completionTokens", 1}}}}
+                                 .dump());
+        replaying.join();
+        if (next_error) std::rethrow_exception(next_error);
+        CHECK(result.action == "move");
+        agents.close();
+    });
+
+    test("stop does not emit sessionEnded", [] {
+        const auto id = std::string("3f6c2d1e-8b7a-4c5d-9e0f-1a2b3c4d5e6f");
+        FakePlatform platform;
+        std::vector<std::string> events;
+        std::mutex events_mu;
+        wsi::AgentServer agents(wsi::AgentServerOptions{
+            .platform_key = "pk_test",
+            .on_event = [&](const wsi::AgentEvent& event) {
+                std::lock_guard lock(events_mu);
+                events.push_back(event.type);
+            },
+            .memory = false,
+            .platform_url = platform.url(),
+        });
+        Pawn pawn;
+        auto agent = agents.start(pawn, wsi::StartOptions{.player_id = id});
+        agent.stop();
+        std::lock_guard lock(events_mu);
+        for (const auto& type : events) CHECK(type != "sessionEnded");
+        agents.close();
+    });
+
+    test("a failed resume ends the session without another socket", [] {
+        const auto id = std::string("3f6c2d1e-8b7a-4c5d-9e0f-1a2b3c4d5e6f");
+        FakePlatform platform;
+        platform.forget_sessions();
+        std::vector<wsi::AgentEvent> events;
+        std::mutex events_mu;
+        wsi::AgentServer agents(wsi::AgentServerOptions{
+            .platform_key = "pk_test",
+            .on_event = [&](const wsi::AgentEvent& event) {
+                std::lock_guard lock(events_mu);
+                events.push_back(event);
+            },
+            .memory = false,
+            .platform_url = platform.url(),
+        });
+        Pawn pawn;
+        auto agent = agents.start(pawn, wsi::StartOptions{.player_id = id});
+        std::exception_ptr error;
+        std::thread turning([&] {
+            try {
+                agent.turn(wsi::TurnOptions{.timeout_ms = 5000});
+            } catch (...) {
+                error = std::current_exception();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        platform.abort_first();
+        turning.join();
+        CHECK(static_cast<bool>(error));
+        try {
+            std::rethrow_exception(error);
+        } catch (const wsi::SessionEndedError& ended) {
+            CHECK(std::string(ended.what()) == "The platform ended this session: Session cannot be resumed");
+        }
+        wait_until([&] {
+            std::lock_guard lock(events_mu);
+            for (const auto& event : events) {
+                if (event.type == "reconnected") return true;
+            }
+            return false;
+        });
+        bool saw = false;
+        {
+            std::lock_guard lock(events_mu);
+            for (const auto& event : events) {
+                if (event.type != "sessionEnded") continue;
+                CHECK(event.error == "Session cannot be resumed");
+                CHECK(event.session_id == agent.session_id());
+                saw = true;
+            }
+        }
+        CHECK(saw);
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        CHECK(platform.socket_count() == 2);
+        const auto started = std::chrono::steady_clock::now();
+        bool again = false;
+        try {
+            agent.turn(wsi::TurnOptions{.timeout_ms = 5000});
+        } catch (const wsi::SessionEndedError&) {
+            again = true;
+        }
+        CHECK(again);
+        CHECK(std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1000));
+        auto next = agents.start(pawn, wsi::StartOptions{.player_id = id});
+        CHECK(next.session_id() != agent.session_id());
+        wsi::TurnResult result;
+        std::exception_ptr next_error;
+        std::thread replaying([&] {
+            try {
+                result = next.turn(wsi::TurnOptions{.timeout_ms = 5000});
+            } catch (...) {
+                next_error = std::current_exception();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        platform.send_latest(wsi::Json{{"type", "turn_result"},
+                                       {"sessionId", next.session_id()},
+                                       {"ok", true},
+                                       {"action", "move"},
+                                       {"args", wsi::Json{{"dx", 1}}},
+                                       {"result", wsi::Json{{"dx", 1}}},
+                                       {"attempts", 1},
+                                       {"usage", wsi::Json{{"promptTokens", 1}, {"completionTokens", 1}}}}
+                                 .dump());
+        replaying.join();
+        if (next_error) std::rethrow_exception(next_error);
+        CHECK(result.action == "move");
+        agents.close();
     });
 
     if (g_failed != 0) {
