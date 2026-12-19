@@ -715,7 +715,8 @@ int main() {
         agents.start(world, wsi::StartOptions{.goal = "Collect wood", .instructions = "Stay calm."});
         CHECK(recording->goal == "Collect wood");
         CHECK(recording->instructions.find("Stay calm.") != std::string::npos);
-        CHECK(recording->instructions.find("call wait first") != std::string::npos);
+        CHECK(recording->instructions.find("wait and see are not tools you can call") != std::string::npos);
+        CHECK(recording->instructions.find("call wait first") == std::string::npos);
         CHECK(recording->instructions.find("done list") != std::string::npos);
         agents.close();
     });
