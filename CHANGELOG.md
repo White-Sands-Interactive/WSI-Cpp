@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 
 - `World` (`wsi/world.hpp`): describe places, things and characters once. It builds each character's view and actions, carries speech, runs shared activities with players, and decides when a character gets a turn. The game calls `update()` every frame. It behaves like `World` in the other SDKs.
 - `StartOptions::invoke_on` sets the executor for one player. `wsi::described` adds a sentence about an argument for the model. `start()` may be called from several threads at once.
