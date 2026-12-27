@@ -49,6 +49,8 @@ struct StartOptions {
     /// Character ID from the Players page. Required when connecting to the platform.
     /// One platform key covers every character in the game; this field chooses which one plays.
     std::optional<std::string> player_id;
+    /// Used for this player in place of AgentServerOptions::invoke_on.
+    Executor invoke_on{};
 };
 
 /// What an inline platform receives for one player.

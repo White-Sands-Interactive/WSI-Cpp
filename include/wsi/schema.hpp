@@ -3,6 +3,7 @@
 #include "wsi/json.hpp"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace wsi {
@@ -18,6 +19,8 @@ struct ArgSpec {
     std::vector<Json> enum_values;
     ArgKind item_kind = ArgKind::Any;
     std::vector<Json> item_enum;
+    /// Shown to the model next to the argument.
+    std::string description{};
 };
 
 inline ArgSpec any(std::string name, bool required = true) {
@@ -91,6 +94,12 @@ inline ArgSpec enumeration(std::string name, std::vector<std::string> values, bo
 
 inline ArgSpec optional(ArgSpec spec) {
     spec.required = false;
+    return spec;
+}
+
+/// The same argument, with a sentence that tells the model what it is for.
+inline ArgSpec described(ArgSpec spec, std::string description) {
+    spec.description = std::move(description);
     return spec;
 }
 

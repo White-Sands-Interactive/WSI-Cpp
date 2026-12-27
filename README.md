@@ -161,6 +161,8 @@ wsi::AgentServer agents(wsi::AgentServerOptions{
 });
 ```
 
+`StartOptions::invoke_on` does the same for one player, in place of the server's.
+
 The thread that runs those tasks must not block on `turn()`, because the turn needs it to run `see()`. Use `request_turn` there. Any thread may call `stop()` and `close()`.
 
 ### Errors
@@ -243,6 +245,50 @@ wsi::AgentServer agents(wsi::AgentServerOptions{.memory_path = "saves/agents.sql
 
 `subgoals = false` tells the platform to drop `add_subgoal`, `update_subgoal`, and `complete_subgoal`. The platform owns those tools. The SDK only forwards the flag on the live `start_session` and emits a `subgoal` event when the platform reports one. The offline loop follows the same flag with its own board. `handle.subgoals()` returns the active ones, each with `id`, `objective`, and `progress`.
 
+### World
+
+`World` builds a living world on top of the agent player, so a game does not write a view or actions per character. The game provides places, things with activities, and a `wsi::Body` per character with `position`, `move_to`, `stop` and `say`. `World` gives each character its actions (`say`, `go_to`, `approach`, `use`, `join`, `follow`, `invite`, `give`, `emote`, `idle`), carries speech between characters and players, and decides when a character needs a turn. Who each character is comes from its story in the web app.
+
+```cpp
+#include "wsi/world.hpp"
+
+wsi::AgentServer agents;
+wsi::World world(agents, {.name = "Sandy Shores", .about = "A small beach town."});
+world.add_place("cafe", {60, 0}, "Mia's cafe");
+world.add_thing("espresso_machine", {
+    .position = {64, -4},
+    .activities = {{"make_coffee", {.description = "Make a coffee", .seconds = 6, .gives = "coffee"}}},
+    .place = "cafe",
+});
+world.add_character({.id = mia_character_id, .name = "Mia", .body = mia_body, .home = "cafe"});
+world.add_person("Alex", [&] { return alex.position(); });
+auto listening = world.on([](const wsi::WorldEvent& event) { show(event); });
+world.start();
+world.say("Alex", "Hi Mia!");
+
+while (running) {
+    world.update();
+    draw();
+}
+```
+
+Call `world.update()` every frame, and use `World` only from that thread. Bodies, callbacks and events run inside `update()`, so they may touch game objects. It needs no `invoke_on`. `add_character` waits for the platform, so call it while loading. Nothing else blocks. The `AgentServer` must outlive the world.
+
+`move_to` receives a callback. Call it with `true` on arrival, or `false` when the walk was interrupted, from any thread.
+
+An activity with `shared = true` can be done by several people at once. Tell the world what a player is doing, and a character doing the same activity is told they are doing it together:
+
+```cpp
+world.start_person_activity("Alex", "boombox", "dance");
+world.stop_person_activity("Alex");
+```
+
+`CharacterOptions::actions` adds actions only your game has.
+
+A failed turn is tried again after `retry_seconds`, then more slowly. A character whose session ended gets a new one before its next turn, and a `restarted` event is emitted. When the connection is lost for good, `World` stops giving turns.
+
+No character takes a turn while no player is in the world, unless you set `pause_when_empty = false`. `pause()` also closes every character's session, and `resume()` opens new ones.
+
 ### Testing without a platform
 
 `wsi::testing::create_test_platform` runs the same wait, act, and retry loop in memory. The script is the list of tool calls, in order. No key and no socket. Every session on that server consumes the script from one shared queue.
@@ -295,7 +341,7 @@ Messages on the socket use the same camelCase fields as the other SDKs (`session
 | `examples/forest.cpp` | Two villagers, bound methods |
 | `examples/courier.cpp` | An integer argument and a goal |
 | `examples/ferry.cpp` | One passenger chosen each turn |
-| `tests` | The same cases as the other SDKs |
+| `tests` | The same cases as the other SDKs. `world-fixture.json` is the same file in each |
 
 ```sh
 cmake -S . -B build

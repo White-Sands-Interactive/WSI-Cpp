@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `World` (`wsi/world.hpp`): describe places, things and characters once. It builds each character's view and actions, carries speech, runs shared activities with players, and decides when a character gets a turn. The game calls `update()` every frame. It behaves like `World` in the other SDKs.
+- `StartOptions::invoke_on` sets the executor for one player. `wsi::described` adds a sentence about an argument for the model. `start()` may be called from several threads at once.
 - `handle.subgoals()` returns the subgoals the model is working on, and `handle.is_busy()` tells whether a turn is being played.
 - `handle.request_turn(callback)` plays a turn without blocking, for a game loop. `AgentServerOptions::invoke_on` runs `see()`, the player's actions, and that callback on a thread the game chooses.
 - A `connectionLost` event is emitted when the SDK stops trying to reconnect. Every session has then ended, and `turn()` throws `ConnectionLostError` at once. A login the platform refuses during a reconnect used to leave turns waiting out their timeout.

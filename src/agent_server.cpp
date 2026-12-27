@@ -362,6 +362,8 @@ struct AgentServer::State : std::enable_shared_from_this<State> {
     std::vector<std::shared_ptr<Request>> requests;
     int next_listener = 1;
     std::vector<std::pair<int, EventListener>> listeners;
+    /// Held while connecting, so start() may be called from several threads.
+    std::mutex connect_mu;
     bool started = false;
     bool closing = false;
 
@@ -385,9 +387,11 @@ struct AgentHandle::Access {
     bool platform_memory = false;
     std::shared_ptr<RelationshipBook> relationships;
     std::shared_ptr<SubgoalList> subgoals;
+    Executor invoke_on;
 };
 
 void AgentServer::State::ensure_connected() {
+    std::lock_guard connecting(connect_mu);
     if (inline_platform || started) {
         started = true;
         return;
@@ -704,8 +708,9 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
         }
     }
     const Json tools = reflected.tools;
+    const Executor invoke_on = options.invoke_on ? options.invoke_on : state_->invoke_on;
     auto server = std::make_shared<detail::SessionMcpServer>(std::move(reflected), gate, "agent-player:" + player_name,
-                                                            std::move(actions), state_->invoke_on);
+                                                            std::move(actions), invoke_on);
     auto session = std::make_shared<State::Session>();
     session->id = session_id;
     session->token = session_token;
@@ -779,6 +784,7 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
     handle.state_->platform_memory = options.memory;
     handle.state_->relationships = session->relationships;
     handle.state_->subgoals = session->subgoals;
+    handle.state_->invoke_on = invoke_on;
     return handle;
 }
 
@@ -839,7 +845,10 @@ void AgentServer::close() {
             state->memory->close();
             state->memory.reset();
         }
-        state->started = false;
+        {
+            std::lock_guard connecting(state->connect_mu);
+            state->started = false;
+        }
     } catch (...) {
         std::lock_guard lock(state->mu);
         state->closing = false;
@@ -901,7 +910,8 @@ void AgentHandle::request_turn(std::function<void(const TurnOutcome&)> done, con
         std::lock_guard lock(server->requests_mu);
         server->requests.push_back(request);
     }
-    std::thread([server, session, request, refused, timeout, signal = options.signal, done = std::move(done)] {
+    std::thread([server, session, request, refused, timeout, signal = options.signal, done = std::move(done),
+                 invoke_on = state_ ? state_->invoke_on : Executor{}] {
         if (server) {
             std::lock_guard lock(server->requests_mu);
             request->thread = std::this_thread::get_id();
@@ -916,8 +926,8 @@ void AgentHandle::request_turn(std::function<void(const TurnOutcome&)> done, con
             }
         }
         try {
-            if (server && server->invoke_on) {
-                server->invoke_on([done, outcome] { done(outcome); });
+            if (invoke_on) {
+                invoke_on([done, outcome] { done(outcome); });
             } else {
                 done(outcome);
             }

@@ -195,7 +195,7 @@ class FakePlatform {
     std::unique_ptr<wsi::net::WsServer> server_;
 };
 
-void wait_until(const std::function<bool()>& ready) {
+[[maybe_unused]] void wait_until(const std::function<bool()>& ready) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!ready()) {
         if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("timed out");

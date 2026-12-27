@@ -49,6 +49,7 @@ add_library(wsi_agent_player
     src/testing.cpp
     src/turn_gate.cpp
     src/websocket.cpp
+    src/world.cpp
 )
 
 target_include_directories(wsi_agent_player
@@ -82,6 +83,13 @@ target_include_directories(wsi_core_parity_tests PRIVATE ${CMAKE_CURRENT_SOURCE_
 target_compile_definitions(wsi_core_parity_tests PRIVATE WSI_PACKAGE_VERSION="${PROJECT_VERSION}")
 target_compile_options(wsi_core_parity_tests PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(wsi_world_tests tests/world_test.cpp)
+target_link_libraries(wsi_world_tests PRIVATE wsi_agent_player)
+target_include_directories(wsi_world_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(wsi_world_tests PRIVATE
+    WSI_WORLD_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/world-fixture.json")
+target_compile_options(wsi_world_tests PRIVATE -Wall -Wextra -Wpedantic)
+
 add_executable(wsi_forest examples/forest.cpp)
 target_link_libraries(wsi_forest PRIVATE wsi_agent_player)
 
@@ -94,6 +102,7 @@ target_link_libraries(wsi_ferry PRIVATE wsi_agent_player)
 enable_testing()
 add_test(NAME agent_player COMMAND wsi_agent_player_tests)
 add_test(NAME core_parity COMMAND wsi_core_parity_tests)
+add_test(NAME world COMMAND wsi_world_tests)
 add_test(NAME forest COMMAND wsi_forest)
 add_test(NAME courier COMMAND wsi_courier)
 add_test(NAME ferry COMMAND wsi_ferry)
