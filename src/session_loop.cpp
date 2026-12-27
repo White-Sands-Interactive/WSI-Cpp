@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -339,7 +340,7 @@ TurnReport SessionLoop::play_turn(const Json& action_tools, const std::string& v
             // A later action that fails ends the turn. The ones before it stand.
             for (std::size_t i = 1; i < allowed; ++i) {
                 const auto [step_error, step_result] = play(moves[i]);
-                Step step{moves[i].name, moves[i].arguments, step_result.json, std::nullopt};
+                Step step{moves[i].name, moves[i].arguments, std::make_optional(step_result.json), std::nullopt};
                 if (!step_error.empty()) step.error = step_error;
                 steps.push_back(std::move(step));
                 if (!step_error.empty()) break;
