@@ -50,7 +50,7 @@ class TurnTimeoutError : public Error {
     explicit TurnTimeoutError(const std::string& message) : Error(message) {}
 };
 
-/// The socket dropped and the session could not be resumed.
+/// The SDK stopped trying to reconnect. Every session has ended.
 class ConnectionLostError : public Error {
  public:
     explicit ConnectionLostError(const std::string& message = "Connection to the platform was lost")

@@ -13,6 +13,7 @@ struct TurnGate::Impl {
     bool turn_active = false;
     bool turn_done = false;
     std::exception_ptr turn_error;
+    std::exception_ptr end_error;
     TurnReport turn_report;
 };
 
@@ -32,24 +33,43 @@ void TurnGate::wait_for_turn() {
 }
 
 TurnReport TurnGate::run_turn(std::optional<int> timeout_ms, AbortSignal* signal) {
+    begin_turn(signal);
+    return await_turn(timeout_ms, signal);
+}
+
+void TurnGate::begin_turn(AbortSignal* signal) {
     auto impl = impl_;
-    std::unique_lock lock(impl->mu);
+    std::lock_guard lock(impl->mu);
     if (impl->turn_active) throw std::runtime_error("turn() already in progress for this session");
     if (signal != nullptr && signal->aborted()) throw std::runtime_error(signal->reason());
 
     impl->turn_active = true;
     impl->turn_done = false;
     impl->turn_error = nullptr;
+    // The session can end on another thread just before its turn starts.
+    if (impl->stopped) {
+        impl->turn_error = impl->end_error;
+        impl->turn_report = TurnReport{};
+        impl->turn_report.error = "session stopped";
+        impl->turn_done = true;
+    }
     impl->released = true;
     impl->cv.notify_all();
+}
 
+TurnReport TurnGate::await_turn(std::optional<int> timeout_ms, AbortSignal* signal) {
+    auto impl = impl_;
+    std::unique_lock lock(impl->mu);
     auto aborted = std::make_shared<std::atomic<bool>>(false);
     Subscription subscription;
     if (signal != nullptr) {
         std::weak_ptr<Impl> weak = impl;
         subscription = signal->on_abort([weak, aborted] {
+            auto locked = weak.lock();
+            if (!locked) return;
+            std::lock_guard lock(locked->mu);
             aborted->store(true);
-            if (auto locked = weak.lock()) locked->cv.notify_all();
+            locked->cv.notify_all();
         });
         if (signal->aborted()) aborted->store(true);
     }
@@ -104,6 +124,20 @@ void TurnGate::reset() {
         impl->turn_done = true;
     }
     impl->cv.notify_all();
+}
+
+void TurnGate::end(std::exception_ptr error) {
+    {
+        std::lock_guard lock(impl_->mu);
+        impl_->end_error = error;
+    }
+    fail_turn(std::move(error));
+    reset();
+}
+
+bool TurnGate::busy() const {
+    std::lock_guard lock(impl_->mu);
+    return impl_->turn_active;
 }
 
 bool TurnGate::stopped() const {

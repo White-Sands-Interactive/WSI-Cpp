@@ -363,8 +363,60 @@ void SessionActionLog::record(const Json& entry) { memory_->record(session_id_, 
 Json SessionActionLog::done() const { return memory_->done(session_id_); }
 
 SessionMcpServer::SessionMcpServer(ReflectedPlayer player, std::shared_ptr<TurnGate> gate, std::string name,
-                                   std::shared_ptr<SessionActionLog> actions)
-    : player_(std::move(player)), gate_(std::move(gate)), name_(std::move(name)), actions_(std::move(actions)) {}
+                                   std::shared_ptr<SessionActionLog> actions, Executor invoke_on)
+    : player_(std::move(player)),
+      gate_(std::move(gate)),
+      name_(std::move(name)),
+      actions_(std::move(actions)),
+      invoke_on_(std::move(invoke_on)) {}
+
+/// One player method handed to the game's executor.
+struct SessionMcpServer::Invocation {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool started = false;
+    bool done = false;
+    bool abandoned = false;
+    std::thread::id thread;
+    Json result = nullptr;
+    std::exception_ptr error;
+};
+
+/// Run a player method, on the game's executor when there is one, and wait for it.
+Json SessionMcpServer::invoke(const std::function<Json(const Json&)>& method, const Json& args) {
+    if (!invoke_on_) return method(args);
+    auto call = std::make_shared<Invocation>();
+    {
+        std::lock_guard lock(mu_);
+        if (closed_) throw std::runtime_error("session stopped");
+        running_ = call;
+    }
+    invoke_on_([call, method, args] {
+        {
+            std::lock_guard lock(call->mu);
+            if (call->abandoned) return;
+            call->started = true;
+            call->thread = std::this_thread::get_id();
+        }
+        Json result = nullptr;
+        std::exception_ptr error;
+        try {
+            result = method(args);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        std::lock_guard lock(call->mu);
+        call->result = std::move(result);
+        call->error = error;
+        call->done = true;
+        call->cv.notify_all();
+    });
+    std::unique_lock lock(call->mu);
+    call->cv.wait(lock, [&] { return call->done || call->abandoned; });
+    if (!call->done) throw std::runtime_error("session stopped");
+    if (call->error) std::rethrow_exception(call->error);
+    return call->result;
+}
 
 SessionMcpServer::~SessionMcpServer() { close(); }
 
@@ -381,10 +433,21 @@ void SessionMcpServer::connect(const std::shared_ptr<MessageTransport>& transpor
 }
 
 void SessionMcpServer::close() {
+    std::shared_ptr<Invocation> call;
     {
         std::lock_guard lock(mu_);
         closed_ = true;
         cv_.notify_all();
+        call = running_;
+    }
+    if (call) {
+        // The game's executor may be this very thread, so a call it has not started must not be waited for.
+        // One that is running elsewhere is, so the player is free once close() returns.
+        std::lock_guard lock(call->mu);
+        if (!call->started || call->thread == std::this_thread::get_id()) {
+            call->abandoned = true;
+            call->cv.notify_all();
+        }
     }
     if (thread_.joinable()) thread_.join();
     if (transport_) {
@@ -465,7 +528,7 @@ Json SessionMcpServer::call_tool(const Json& params) {
         }
         if (action == nullptr) return tool_error("Unknown tool: " + name);
         try {
-            Json result = action->invoke(args);
+            Json result = invoke(action->invoke, args);
             if (actions_) {
                 actions_->record(Json{{"action", name}, {"args", args}, {"ok", true}});
             }
@@ -483,7 +546,7 @@ Json SessionMcpServer::call_tool(const Json& params) {
 }
 
 Json SessionMcpServer::viewed() {
-    Json view = player_.see.invoke(Json::object());
+    Json view = invoke(player_.see.invoke, Json::object());
     if (!actions_) return view;
     return view_with_done(view, actions_->done());
 }

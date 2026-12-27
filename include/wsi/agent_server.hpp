@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace wsi {
 
@@ -18,32 +19,38 @@ class MessageTransport;
 
 class AbortSignal;
 
+/// Runs a task on a thread the game chooses, for example by queueing it for the next frame.
+using Executor = std::function<void(std::function<void()> task)>;
+
 struct TurnOptions {
     /// Overrides the server default. turn() throws TurnTimeoutError when exceeded.
-    std::optional<int> timeout_ms;
+    std::optional<int> timeout_ms{};
     /// Abort the wait for the platform's turn result. nullptr means no signal.
     AbortSignal* signal = nullptr;
 };
 
 struct StartOptions {
     /// Label stored with the session. Defaults to the player type name.
-    std::optional<std::string> name;
+    std::optional<std::string> name{};
     /// Added to the model prompt for this player only.
-    std::optional<std::string> goal;
+    std::optional<std::string> goal{};
     /// Extra instructions appended to the default agent prompt.
-    std::optional<std::string> instructions;
+    std::optional<std::string> instructions{};
     /// Send only `instructions`. The default prompt and the server prompt are left out.
     bool own_instructions = false;
     /// Ask the platform to keep this character's memory and relationships.
     /// The local `done` list is left out of the view. This is not AgentServerOptions::memory.
     bool memory = false;
     /// How many game actions one turn may play, from 1 to 4. Omit it and the platform plays one.
-    std::optional<int> max_actions;
+    /// Anything else throws before connecting.
+    std::optional<int> max_actions{};
     /// False tells the platform to drop its subgoal tools. The platform owns those tools.
     bool subgoals = true;
     /// Character ID from the Players page. Required when connecting to the platform.
     /// One platform key covers every character in the game; this field chooses which one plays.
-    std::optional<std::string> player_id;
+    std::optional<std::string> player_id{};
+    /// Used for this player in place of AgentServerOptions::invoke_on.
+    Executor invoke_on{};
 };
 
 /// What an inline platform receives for one player.
@@ -53,15 +60,19 @@ struct StartSession {
     std::string name;
     Json tools = Json::array();
     std::string instructions;
-    std::optional<std::string> goal;
+    std::optional<std::string> goal{};
     /// Character ID, when the caller supplied one. The offline loop does not read it.
     std::string player_id;
     std::function<void(const TurnReport&)> on_turn_result;
     std::function<void(const AgentEvent&)> on_event;
     std::function<void(int tokens)> on_usage;
-    Logger logger;
+    Logger logger{};
     /// Linked to this session's tool server. The testing loop reads it. Game code leaves it alone.
-    std::shared_ptr<detail::MessageTransport> transport;
+    std::shared_ptr<detail::MessageTransport> transport{};
+    /// How many game actions one turn may play. Empty means one.
+    std::optional<int> max_actions{};
+    /// False takes the subgoal tools away.
+    bool subgoals = true;
 };
 
 /// In-process platform used by testing::create_test_platform and local runs.
@@ -80,24 +91,28 @@ struct AgentServerOptions {
     /// Defaults to the WSI_PLATFORM_KEY environment variable.
     /// Not required when inline_platform is set.
     /// The character is selected per session with StartOptions::player_id.
-    std::optional<std::string> platform_key;
+    std::optional<std::string> platform_key{};
     /// Skip the outbound WebSocket and run against this in-process platform.
-    std::shared_ptr<InlinePlatform> inline_platform;
+    std::shared_ptr<InlinePlatform> inline_platform{};
     /// Replaces the default agent instructions for every character on this server.
-    std::optional<std::string> instructions;
+    std::optional<std::string> instructions{};
     /// Default timeout for turn(). Default: 60 seconds.
-    std::optional<int> turn_timeout_ms;
+    std::optional<int> turn_timeout_ms{};
     /// Receives connection and session events for every player on this server.
-    EventListener on_event;
+    EventListener on_event{};
     /// Where the SDK writes warnings. Nothing is written when the functions are empty.
-    Logger logger;
+    Logger logger{};
     /// Turn the action log off. The view then has no done field.
     bool memory = true;
     /// SQLite file of actions each character has already called.
     /// Defaults to .wsi/agent-memory.sqlite in the current directory.
-    std::optional<std::string> memory_path;
-    /// Test hook. Game code leaves this empty and connects to kPlatformUrl.
-    std::optional<std::string> platform_url;
+    std::optional<std::string> memory_path{};
+    /// WebSocket URL of the platform. Leave it empty to connect to kPlatformUrl.
+    std::optional<std::string> platform_url{};
+    /// Runs see(), the player's actions, and request_turn() callbacks. Set it when they touch objects that
+    /// belong to one thread. Leave it empty and they run on the SDK's threads.
+    /// The thread that runs these tasks must not block on turn(): use request_turn() there.
+    Executor invoke_on{};
 };
 
 /// Cancel a turn() wait. abort() unblocks the wait with reason.
@@ -132,6 +147,17 @@ class AgentHandle {
     /// Returns what the agent did, or throws after a second failed action, a timeout, a lost connection,
     /// or SessionEndedError when the platform has ended the session.
     TurnResult turn(const TurnOptions& options = {});
+
+    /// Grant this session one turn without blocking. `done` is called exactly once, through
+    /// AgentServerOptions::invoke_on when it is set, otherwise on an SDK thread.
+    /// Once stop() returns, `done` has been called or handed to invoke_on. options.signal must outlive the turn.
+    void request_turn(std::function<void(const TurnOutcome&)> done, const TurnOptions& options = {});
+
+    /// True while a turn is being played.
+    bool is_busy() const;
+
+    /// The subgoals the model is working on in this session.
+    std::vector<Subgoal> subgoals() const;
 
     /// Stop the remote agent for this session. The AgentServer stays up.
     void stop();
@@ -180,8 +206,8 @@ class AgentServer {
     /// Stop every session and close the platform connection.
     void close();
 
-    /// Close the socket so a blocked start() or turn() returns. Local sessions
-    /// are left in place until close().
+    /// Close the platform socket from any thread, for good. A start() that is waiting throws.
+    /// A turn() that is waiting keeps waiting, and sessions stay until close().
     void interrupt();
 
  private:

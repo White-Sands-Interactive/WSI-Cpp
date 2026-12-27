@@ -3,6 +3,7 @@
 #include "wsi/error.hpp"
 #include "wsi/json.hpp"
 
+#include <exception>
 #include <functional>
 #include <optional>
 #include <string>
@@ -19,6 +20,13 @@ struct Relationship {
     std::optional<std::string> note;
 };
 
+/// One active subgoal the model set for this session. `progress` holds its newest notes, oldest first.
+struct Subgoal {
+    std::string id;
+    std::string objective;
+    std::vector<std::string> progress;
+};
+
 /// One game action inside a turn that played more than one. Subgoal calls are not steps.
 struct Step {
     std::string action;
@@ -28,9 +36,10 @@ struct Step {
 };
 
 /// One action, subgoal change, retry, failure, memory change, or connection change.
-/// `disconnected` and `reconnected` have no session id.
+/// `disconnected`, `reconnected`, and `connectionLost` have no session id.
 /// `type` is `action`, `subgoal`, `retry`, `turnFailed`, `memory`, `relationship`,
-/// `sessionEnded`, `disconnected`, or `reconnected`.
+/// `sessionEnded`, `disconnected`, `reconnected`, or `connectionLost`.
+/// `connectionLost` means the SDK stopped trying to reconnect. Every session has ended, and `error` says why.
 /// A `subgoal` event's `args` carries `id` when the platform assigned or received one.
 struct AgentEvent {
     std::string type;
@@ -95,6 +104,20 @@ struct TurnResult {
     TokenUsage usage;
     /// Every game action played, when the platform sends `steps`. Absent when it does not.
     std::optional<std::vector<Step>> steps;
+};
+
+/// What AgentHandle::request_turn hands to its callback: a result, or the error turn() would have thrown.
+struct TurnOutcome {
+    std::optional<TurnResult> result;
+    std::exception_ptr error;
+
+    bool ok() const { return result.has_value(); }
+
+    /// The result. Rethrows the error when there is none.
+    const TurnResult& get() const {
+        if (error) std::rethrow_exception(error);
+        return *result;
+    }
 };
 
 /// Outcome of one turn. The platform sends this as `turn_result`.

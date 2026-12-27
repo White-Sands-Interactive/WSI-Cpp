@@ -6,6 +6,8 @@
 #include "wsi/error.hpp"
 #include "wsi/protocol.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -27,6 +29,8 @@ struct PlatformConnection::Waiter {
     std::exception_ptr error;
     Json envelope = Json::object();
     int timeout_ms = 15000;
+    std::string key;
+    std::string kind;
 };
 
 struct PlatformConnection::State {
@@ -47,7 +51,9 @@ struct PlatformConnection::State {
     std::condition_variable ready_cv;
     bool ready = false;
     std::exception_ptr ready_error;
-    bool closed = false;
+    std::atomic<bool> closed{false};
+    /// Set while this socket is asking to resume its sessions.
+    std::atomic<bool> resuming{false};
     bool ever_connected = false;
     bool net_started = false;
     int reconnect_attempt = 0;
@@ -58,7 +64,8 @@ PlatformConnection::PlatformConnection(
     std::function<void()> on_disconnect, std::function<void()> on_reconnect,
     std::function<void(std::exception_ptr)> on_error,
     std::function<std::vector<std::pair<std::string, std::string>>()> sessions,
-    std::function<void(const std::string& session_id, const std::string& message)> on_session_lost)
+    std::function<void(const std::string& session_id, const std::string& message)> on_session_lost,
+    std::function<void(const std::string& reason)> on_give_up)
     : url_(std::move(url)),
       platform_key_(std::move(platform_key)),
       client_id_(uuid_v4()),
@@ -69,6 +76,7 @@ PlatformConnection::PlatformConnection(
       on_error_(std::move(on_error)),
       sessions_(std::move(sessions)),
       on_session_lost_(std::move(on_session_lost)),
+      on_give_up_(std::move(on_give_up)),
       state_(std::make_unique<State>()) {}
 
 PlatformConnection::~PlatformConnection() { close(); }
@@ -104,31 +112,27 @@ void PlatformConnection::send(const Json& envelope) {
     throw std::runtime_error("Not connected to platform");
 }
 
-void PlatformConnection::begin_wait(const std::string& session_id, const std::string& kind, int timeout_ms) {
+std::shared_ptr<PlatformConnection::Waiter> PlatformConnection::begin_wait(const std::string& session_id,
+                                                                           const std::string& kind, int timeout_ms) {
     auto waiter = std::make_shared<Waiter>();
     waiter->timeout_ms = timeout_ms;
+    waiter->key = key_for(session_id, kind);
+    waiter->kind = kind;
     std::lock_guard lock(state_->pending_mu);
-    state_->pending[key_for(session_id, kind)] = std::move(waiter);
+    state_->pending[waiter->key] = waiter;
+    return waiter;
 }
 
-void PlatformConnection::wait(const std::string& session_id, const std::string& kind) {
-    const std::string key = key_for(session_id, kind);
-    std::shared_ptr<Waiter> waiter;
-    {
-        std::lock_guard lock(state_->pending_mu);
-        auto found = state_->pending.find(key);
-        if (found == state_->pending.end()) throw std::runtime_error("Timed out waiting for session " + kind);
-        waiter = found->second;
-    }
+void PlatformConnection::wait(const std::shared_ptr<Waiter>& waiter) {
     {
         std::unique_lock lock(waiter->mu);
         if (!waiter->cv.wait_for(lock, std::chrono::milliseconds(waiter->timeout_ms), [&] { return waiter->done; })) {
             lock.unlock();
             std::lock_guard pending_lock(state_->pending_mu);
-            auto found = state_->pending.find(key);
+            auto found = state_->pending.find(waiter->key);
             if (found != state_->pending.end() && found->second == waiter) state_->pending.erase(found);
             std::lock_guard again(waiter->mu);
-            if (!waiter->done) throw std::runtime_error("Timed out waiting for session " + kind);
+            if (!waiter->done) throw std::runtime_error("Timed out waiting for session " + waiter->kind);
         }
         if (waiter->error) std::rethrow_exception(waiter->error);
     }
@@ -202,6 +206,11 @@ void PlatformConnection::net_main() {
 
 void PlatformConnection::hello() {
     state_->ws.connect(url_);
+    // close() may have run while this socket was still connecting, too early to abort it.
+    if (state_->closed) {
+        state_->ws.abort();
+        throw std::runtime_error("platform connection closed");
+    }
     state_->ws.send_text(Json{{"type", "hello"},
                               {"platformKey", platform_key_},
                               {"clientId", client_id_},
@@ -226,10 +235,8 @@ bool PlatformConnection::reconnect() {
     if (on_disconnect_) on_disconnect_();
     while (!state_->closed) {
         if (state_->reconnect_attempt >= kMaxReconnectAttempts) {
-            state_->closed = true;
-            auto error = std::make_exception_ptr(ConnectionLostError("Could not reconnect to the platform"));
-            if (on_error_) on_error_(error);
-            fail_waiters(error);
+            const std::string reason = "Could not reconnect to the platform";
+            give_up(std::make_exception_ptr(ConnectionLostError(reason)), reason);
             return false;
         }
         int delay = 250;
@@ -239,43 +246,52 @@ bool PlatformConnection::reconnect() {
         log_line(logger_, "warn", "platform connection dropped; retrying in " + std::to_string(delay) + "ms");
         {
             std::unique_lock lock(state_->mu);
-            if (state_->cv.wait_for(lock, std::chrono::milliseconds(delay), [&] { return state_->closed; })) return false;
+            if (state_->cv.wait_for(lock, std::chrono::milliseconds(delay), [&] { return state_->closed.load(); })) {
+                return false;
+            }
         }
+        bool greeted = false;
         try {
             hello();
-            state_->ever_connected = true;
+            greeted = true;
             state_->reconnect_attempt = 0;
-            resume_sessions();
+            // The heartbeat also ends a resume the platform never answers.
+            state_->resuming = true;
             start_heartbeat();
+            resume_sessions();
+            state_->resuming = false;
             if (on_reconnect_) on_reconnect_();
             return true;
-        } catch (const PlatformAuthError&) {
-            state_->closed = true;
-            if (on_error_) on_error_(std::current_exception());
-            fail_waiters(std::current_exception());
+        } catch (const PlatformAuthError& refused) {
+            give_up(std::current_exception(), refused.what());
             return false;
-        } catch (const ProtocolVersionError&) {
-            state_->closed = true;
-            if (on_error_) on_error_(std::current_exception());
-            fail_waiters(std::current_exception());
+        } catch (const ProtocolVersionError& refused) {
+            give_up(std::current_exception(), refused.what());
             return false;
         } catch (...) {
+            // Drop the socket this attempt opened before trying again.
+            stop_heartbeat();
+            state_->resuming = false;
+            state_->ws.abort();
             if (state_->closed) return false;
+            if (greeted && on_disconnect_) on_disconnect_();
         }
     }
     return false;
 }
 
+/// Reconnecting stopped for good: out of attempts, or the platform refused the login.
+void PlatformConnection::give_up(std::exception_ptr error, const std::string& reason) {
+    state_->closed = true;
+    if (on_error_) on_error_(error);
+    if (on_give_up_) on_give_up_(reason);
+    fail_waiters(error);
+}
+
 void PlatformConnection::resume_sessions() {
     const auto sessions = sessions_ ? sessions_() : std::vector<std::pair<std::string, std::string>>{};
     for (const auto& [session_id, session_token] : sessions) {
-        begin_wait(session_id, "resume");
-        const std::string key = key_for(session_id, "resume");
-        std::shared_ptr<Waiter> waiter;
-        {
-            std::lock_guard lock(state_->pending_mu);
-            waiter = state_->pending.at(key);
-        }
+        const auto waiter = begin_wait(session_id, "resume");
         send(Json{{"type", "resume_session"}, {"sessionId", session_id}, {"sessionToken", session_token}});
         while (!state_->closed) {
             {
@@ -308,6 +324,11 @@ void PlatformConnection::dispatch(const Json& envelope) {
         if (on_envelope_) on_envelope_(envelope);
         settle(key_for(session_id, "start"), &envelope, nullptr);
         return;
+    }
+    // The platform refused to start this session. Its message is the reason start() throws.
+    if (type == "error" && !session_id.empty()) {
+        settle(key_for(session_id, "start"), nullptr,
+               std::make_exception_ptr(std::runtime_error(envelope.value("message", "session could not start"))));
     }
     // The platform no longer has this session. End it and keep resuming the others.
     if (type == "resume_err" && !session_id.empty()) {
@@ -380,6 +401,11 @@ void PlatformConnection::start_heartbeat() {
                 return;
             }
             if (!state_->ws.is_open()) continue;
+            if (state_->resuming) {
+                log_line(logger_, "warn", "platform did not answer a resume");
+                state_->ws.abort();
+                continue;
+            }
             const std::string id = uuid_v4();
             state_->pending_pong = id;
             lock.unlock();

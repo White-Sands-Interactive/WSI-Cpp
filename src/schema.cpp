@@ -176,6 +176,7 @@ Json input_schema(const std::vector<ArgSpec>& specs) {
     Json required = Json::array();
     for (const auto& spec : specs) {
         properties[spec.name] = property_schema(spec);
+        if (!spec.description.empty()) properties[spec.name]["description"] = spec.description;
         if (spec.required) required.push_back(spec.name);
     }
     Json schema = Json{{"type", "object"}, {"properties", std::move(properties)}};

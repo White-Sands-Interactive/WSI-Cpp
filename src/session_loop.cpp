@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -12,11 +13,6 @@
 
 namespace wsi {
 namespace {
-
-std::string compose_instructions(const std::string& instructions, const std::optional<std::string>& goal) {
-    if (!goal || goal->empty()) return instructions;
-    return instructions + "\n\nYour goal: " + *goal;
-}
 
 std::string tool_error_message(const detail::ToolPayload& result) {
     if (result.json.is_object() && result.json.contains("error")) {
@@ -71,12 +67,9 @@ std::string arg_string(const Json& args, const std::string& key) {
     return "";
 }
 
-struct Subgoal {
-    std::string id;
-    std::string objective;
-    std::vector<std::string> notes;
-};
+}  // namespace
 
+/// One session's active subgoals, as the platform keeps them. Limits and texts match the hosted loop.
 struct SubgoalBoard {
     std::vector<Subgoal> items;
     int next = 0;
@@ -91,12 +84,12 @@ struct SubgoalBoard {
         for (const auto& item : items) {
             text += "\n" + item.id + ". " + item.objective;
             text += "\n   progress: ";
-            if (item.notes.empty()) {
+            if (item.progress.empty()) {
                 text += "none";
             } else {
-                for (std::size_t i = 0; i < item.notes.size(); ++i) {
+                for (std::size_t i = 0; i < item.progress.size(); ++i) {
                     if (i != 0) text += "; ";
-                    text += item.notes[i];
+                    text += item.progress[i];
                 }
             }
         }
@@ -140,9 +133,9 @@ struct SubgoalBoard {
         }
         Subgoal* item = find(id);
         if (item == nullptr) return {"", id, "no active subgoal with id " + id};
-        item->notes.push_back(progress);
-        if (static_cast<int>(item->notes.size()) > kMaxProgressNotes) {
-            item->notes.erase(item->notes.begin(), item->notes.end() - kMaxProgressNotes);
+        item->progress.push_back(progress);
+        if (static_cast<int>(item->progress.size()) > kMaxProgressNotes) {
+            item->progress.erase(item->progress.begin(), item->progress.end() - kMaxProgressNotes);
         }
         return {"Updated subgoal " + id + ".", id, ""};
     }
@@ -166,7 +159,12 @@ struct SubgoalBoard {
     }
 };
 
-Json subgoal_tools() {
+namespace {
+
+/// The active ids are listed, so a model can only pick a real one.
+Json subgoal_tools(const std::vector<Subgoal>& active) {
+    Json id{{"type", "string"}};
+    for (const auto& subgoal : active) id["enum"].push_back(subgoal.id);
     return Json::array({
         Json{{"name", "add_subgoal"},
              {"description", "Add a subgoal for this session. It stays until you complete it. This is not a game move."},
@@ -180,7 +178,7 @@ Json subgoal_tools() {
              {"inputSchema",
               Json{{"type", "object"},
                    {"properties",
-                    Json{{"id", Json{{"type", "string"}}},
+                    Json{{"id", id},
                          {"progress", Json{{"type", "string"}, {"description", "What has happened toward this subgoal."}}}}},
                    {"required", Json::array({"id", "progress"})},
                    {"additionalProperties", false}}}},
@@ -188,24 +186,30 @@ Json subgoal_tools() {
              {"description", "Complete an active subgoal and drop it. This is not a game move."},
              {"inputSchema",
               Json{{"type", "object"},
-                   {"properties", Json{{"id", Json{{"type", "string"}}}}},
+                   {"properties", Json{{"id", id}}},
                    {"required", Json::array({"id"})},
                    {"additionalProperties", false}}}},
     });
 }
 
-Json decision_tools(const Json& actions, bool open) {
-    Json tools = actions;
-    if (!open) return tools;
-    for (const auto& tool : subgoal_tools()) tools.push_back(tool);
-    return tools;
+Json assistant_message(const testing::ToolCall& call) {
+    return Json{{"role", "assistant"}, {"content", "Called " + call.name + "(" + call.arguments.dump() + ")"}};
 }
 
-std::string turn_prompt(const std::string& view, const std::string& goals) {
-    return "It is your turn. Current view:\n" + view + "\n\n" + goals +
-           "\n\nYou may call add_subgoal, update_subgoal, or complete_subgoal. Those are not a move.\n"
-           "Otherwise call exactly one action tool.";
+TurnReport failed_turn(const std::string& error, std::vector<Attempt> attempts, const TokenUsage& usage) {
+    TurnReport report;
+    report.error = error;
+    report.attempts = static_cast<int>(attempts.size());
+    report.attempt_details = std::move(attempts);
+    report.usage = usage;
+    return report;
 }
+
+/// The model could not answer. This turn fails and the next one asks it again.
+class ModelRequestError : public std::runtime_error {
+ public:
+    using std::runtime_error::runtime_error;
+};
 
 }  // namespace
 
@@ -244,38 +248,22 @@ AgentEvent loop_event_to_agent_event(const std::string& session_id, const Json& 
     return out;
 }
 
-SessionLoop::SessionLoop(std::string session_id, std::shared_ptr<detail::MessageTransport> transport,
-                         std::string instructions, std::optional<std::string> goal, std::shared_ptr<testing::Model> model,
-                         Logger logger, std::function<void(const TurnReport&)> on_turn_result,
-                         std::function<void(const AgentEvent&)> on_event, std::function<void(int)> on_usage)
-    : session_id_(std::move(session_id)),
-      transport_(std::move(transport)),
-      instructions_(std::move(instructions)),
-      goal_(std::move(goal)),
-      model_(std::move(model)),
-      logger_(std::move(logger)),
-      on_turn_result_(std::move(on_turn_result)),
-      on_event_(std::move(on_event)),
-      on_usage_(std::move(on_usage)) {}
+SessionLoop::SessionLoop(const StartSession& session, std::shared_ptr<testing::Model> model)
+    : session_(session), model_(std::move(model)), board_(std::make_unique<SubgoalBoard>()) {}
 
 SessionLoop::~SessionLoop() { stop(); }
 
 void SessionLoop::start() {
     if (thread_.joinable()) return;
-    client_.connect(transport_);
+    client_.connect(session_.transport);
     thread_ = std::thread([this] {
         try {
             run();
         } catch (const std::exception& ex) {
             if (stopped_) return;
-            log_line(logger_, "error", "session " + session_id_ + " crashed: " + ex.what());
-            TurnReport report;
-            report.ok = false;
-            report.error = ex.what();
-            report.attempts = 0;
-            if (on_turn_result_) on_turn_result_(report);
+            log_line(session_.logger, "error", "session " + session_.session_id + " crashed: " + ex.what());
+            if (session_.on_turn_result) session_.on_turn_result(failed_turn(ex.what(), {}, {}));
         } catch (...) {
-            if (stopped_) return;
         }
     });
 }
@@ -292,167 +280,182 @@ void SessionLoop::stop() {
 }
 
 void SessionLoop::run() {
-    const Json listed = client_.list_tools();
     Json action_tools = Json::array();
-    if (listed.is_array()) {
-        for (const auto& tool : listed) {
-            const std::string name = tool.value("name", "");
-            if (is_state_tool(name) || is_subgoal_tool(name)) continue;
-            action_tools.push_back(tool);
-        }
+    for (const auto& tool : client_.list_tools()) {
+        if (is_move(tool.value("name", ""))) action_tools.push_back(tool);
     }
-    SubgoalBoard subgoals;
     while (!stopped_) {
-        detail::ToolPayload wait_result;
-        try {
-            wait_result = call_tool("wait", Json::object());
-        } catch (const std::exception&) {
-            if (stopped_) return;
-            throw;
-        }
+        const detail::ToolPayload view = client_.call_tool("wait", Json::object());
         if (stopped_) return;
-        if (wait_result.is_error) {
-            TurnReport report;
-            report.ok = false;
-            report.error = wait_result.text;
-            report.attempts = 0;
-            if (on_turn_result_) on_turn_result_(report);
-            continue;
-        }
-
-        TokenUsage usage;
-        std::vector<Attempt> attempt_details;
-        subgoals.begin_turn();
-        Json messages = Json::array(
-            {Json{{"role", "user"}, {"content", turn_prompt(wait_result.text, subgoals.list_text())}}});
-
-        for (;;) {
-            testing::ToolCall call = decide(decision_tools(action_tools, subgoals.open()), messages, usage);
-            if (is_subgoal_tool(call.name) && subgoals.open()) {
-                const auto [text, id, call_error] = subgoals.apply(call.name, call.arguments);
-                Json args = call.arguments.is_object() ? call.arguments : Json::object();
-                if (!id.empty()) args["id"] = id;
-                Json event = Json{{"event", "subgoal"}, {"action", call.name}, {"args", args}};
-                std::string content = text;
-                if (!call_error.empty()) {
-                    event["error"] = call_error;
-                    content = call_error;
-                    log_line(logger_, "info", "subgoal rejected " + call.name + ": " + call_error);
-                } else {
-                    log_line(logger_, "info", "subgoal updated " + call.name + " id " + id);
-                }
-                emit(event);
-                content += "\n\n" + subgoals.list_text();
-                messages.push_back(Json{{"role", "assistant"},
-                                        {"content", "Called " + call.name + "(" + call.arguments.dump() + ")"}});
-                messages.push_back(Json{{"role", "tool"},
-                                        {"name", call.name},
-                                        {"content", content},
-                                        {"isError", !call_error.empty()}});
-                if (!subgoals.open()) {
-                    messages.push_back(Json{{"role", "user"},
-                                            {"content",
-                                             "Subgoal tools are closed for this turn. Call exactly one game action. "
-                                             "Do not call wait or see."}});
-                }
-                continue;
-            }
-
-            std::string action_error;
-            detail::ToolPayload result;
-            bool failed = false;
-            if (is_subgoal_tool(call.name)) {
-                action_error = "subgoal tools are closed for this turn";
-                failed = true;
-            } else if (is_state_tool(call.name)) {
-                action_error = call.name + " is not an action";
-                failed = true;
-            } else {
-                emit(Json{{"event", "action"}, {"action", call.name}, {"args", call.arguments}});
-                result = call_tool(call.name, call.arguments);
-                if (result.is_error) {
-                    action_error = tool_error_message(result);
-                    failed = true;
-                }
-            }
-            if (!failed) {
-                TurnReport report;
-                report.ok = true;
-                report.action = call.name;
-                report.args = call.arguments;
-                report.result = result.json;
-                report.attempts = static_cast<int>(attempt_details.size()) + 1;
-                report.usage = usage;
-                if (on_turn_result_) on_turn_result_(report);
-                break;
-            }
-            if (!attempt_details.empty() && (is_state_tool(call.name) || is_subgoal_tool(call.name))) {
-                const std::string message = "Retry returned " + call.name + " instead of an action (after: " +
-                                            attempt_details.back().error + ")";
-                emit(Json{{"event", "turnFailed"}, {"error", message}});
-                TurnReport report;
-                report.ok = false;
-                report.error = message;
-                report.attempts = static_cast<int>(attempt_details.size());
-                report.attempt_details = attempt_details;
-                report.usage = usage;
-                if (on_turn_result_) on_turn_result_(report);
-                break;
-            }
-
-            attempt_details.push_back(Attempt{call.name, call.arguments, action_error});
-            if (attempt_details.size() >= 2) {
-                log_line(logger_, "warn", "session " + session_id_ + " retry " + call.name + " failed: " + action_error);
-                emit(Json{{"event", "turnFailed"},
-                          {"action", call.name},
-                          {"args", call.arguments},
-                          {"error", action_error}});
-                TurnReport report;
-                report.ok = false;
-                report.error = action_error;
-                report.attempts = 2;
-                report.attempt_details = std::move(attempt_details);
-                report.usage = usage;
-                if (on_turn_result_) on_turn_result_(report);
-                break;
-            }
-
-            log_line(logger_, "warn",
-                     "session " + session_id_ + " action " + call.name + " failed: " + action_error + "; retrying once");
-            emit(Json{{"event", "retry"}, {"action", call.name}, {"args", call.arguments}, {"error", action_error}});
-            const std::string tool_text = result.text.empty() ? action_error : result.text;
-            messages.push_back(
-                Json{{"role", "assistant"}, {"content", "Called " + call.name + "(" + call.arguments.dump() + ")"}});
-            messages.push_back(
-                Json{{"role", "tool"}, {"name", call.name}, {"content", tool_text}, {"isError", true}});
-            messages.push_back(Json{{"role", "user"},
-                                    {"content", "Action " + call.name + " failed: " + action_error +
-                                                    "\nRetry once with a different legal action (or different arguments)."
-                                                    "\nDo not repeat the same failing call. Do not call wait or see."
-                                                    "\nCurrent view was:\n" +
-                                                    wait_result.text}});
-        }
+        const TurnReport report = view.is_error ? failed_turn(view.text, {}, {}) : play_turn(action_tools, view.text);
+        if (session_.on_turn_result) session_.on_turn_result(report);
     }
 }
 
-testing::ToolCall SessionLoop::decide(const Json& tools, const Json& messages, TokenUsage& usage) {
-    std::string instructions = compose_instructions(instructions_, goal_);
-    instructions += std::string(instructions.empty() ? "" : "\n\n") + kSubgoalInstructions;
-    auto decision = model_->decide(instructions, tools, messages);
+TurnReport SessionLoop::play_turn(const Json& action_tools, const std::string& view) {
+    TokenUsage usage;
+    std::vector<Attempt> attempts;
+    board_->begin_turn();
+    const std::string prompt =
+        session_.subgoals
+            ? "It is your turn. Current view:\n" + view + "\n\n" + board_->list_text() +
+                  "\n\nYou may call add_subgoal, update_subgoal, or complete_subgoal. Those are not a move.\n"
+                  "Otherwise call exactly one action tool."
+            : "It is your turn. Current view:\n" + view + "\nCall exactly one action tool.";
+    Json messages = Json::array({Json{{"role", "user"}, {"content", prompt}}});
+
+    for (;;) {
+        Json tools = action_tools;
+        if (session_.subgoals && board_->open()) {
+            for (const auto& tool : subgoal_tools(board_->items)) tools.push_back(tool);
+        }
+        std::vector<testing::ToolCall> moves;
+        try {
+            for (auto& call : decide(tools, messages, usage)) {
+                if (session_.subgoals && is_subgoal_tool(call.name) && board_->open()) {
+                    use_subgoal(call, messages);
+                } else {
+                    moves.push_back(std::move(call));
+                }
+            }
+        } catch (const ModelRequestError& ex) {
+            log_line(session_.logger, "warn", "session " + session_.session_id + ": " + ex.what());
+            return failed_turn(ex.what(), std::move(attempts), usage);
+        }
+        if (moves.empty()) continue;
+
+        const testing::ToolCall& first = moves.front();
+        auto [error, result] = play(first);
+        if (error.empty()) {
+            TurnReport report;
+            report.ok = true;
+            report.action = first.name;
+            report.args = first.arguments;
+            report.result = result.json;
+            report.attempts = static_cast<int>(attempts.size()) + 1;
+            report.usage = usage;
+            std::vector<Step> steps{Step{first.name, first.arguments, result.json, std::nullopt}};
+            const std::size_t allowed =
+                std::min(moves.size(), static_cast<std::size_t>(session_.max_actions.value_or(1)));
+            // A later action that fails ends the turn. The ones before it stand.
+            for (std::size_t i = 1; i < allowed; ++i) {
+                const auto [step_error, step_result] = play(moves[i]);
+                Step step{moves[i].name, moves[i].arguments, std::make_optional(step_result.json), std::nullopt};
+                if (!step_error.empty()) step.error = step_error;
+                steps.push_back(std::move(step));
+                if (!step_error.empty()) break;
+            }
+            if (steps.size() > 1) report.steps = std::move(steps);
+            return report;
+        }
+
+        if (!attempts.empty() && !is_move(first.name)) {
+            const std::string message = "Retry returned " + first.name + " instead of an action (after: " +
+                                        attempts.back().error + ")";
+            emit(Json{{"event", "turnFailed"}, {"error", message}});
+            return failed_turn(message, std::move(attempts), usage);
+        }
+
+        attempts.push_back(Attempt{first.name, first.arguments, error});
+        if (attempts.size() >= 2) {
+            log_line(session_.logger, "warn",
+                     "session " + session_.session_id + " retry " + first.name + " failed: " + error);
+            emit(Json{{"event", "turnFailed"}, {"action", first.name}, {"args", first.arguments}, {"error", error}});
+            return failed_turn(error, std::move(attempts), usage);
+        }
+
+        log_line(session_.logger, "warn",
+                 "session " + session_.session_id + " action " + first.name + " failed: " + error + "; retrying once");
+        emit(Json{{"event", "retry"}, {"action", first.name}, {"args", first.arguments}, {"error", error}});
+        messages.push_back(assistant_message(first));
+        messages.push_back(Json{{"role", "tool"},
+                                {"name", first.name},
+                                {"content", result.text.empty() ? error : result.text},
+                                {"isError", true}});
+        messages.push_back(Json{{"role", "user"},
+                                {"content", "Action " + first.name + " failed: " + error +
+                                                "\nRetry once with a different legal action (or different arguments)."
+                                                "\nDo not repeat the same failing call. Do not call wait or see."
+                                                "\nCurrent view was:\n" +
+                                                view}});
+    }
+}
+
+/// wait and see are how the loop reads state, and subgoal calls are bookkeeping. Neither is a move.
+bool SessionLoop::is_move(const std::string& name) const {
+    return !is_state_tool(name) && !(session_.subgoals && is_subgoal_tool(name));
+}
+
+std::pair<std::string, detail::ToolPayload> SessionLoop::play(const testing::ToolCall& call) {
+    if (is_state_tool(call.name)) return {call.name + " is not an action", {}};
+    if (!is_move(call.name)) return {"subgoal tools are closed for this turn", {}};
+    emit(Json{{"event", "action"}, {"action", call.name}, {"args", call.arguments}});
+    auto result = client_.call_tool(call.name, call.arguments);
+    std::string error;
+    if (result.is_error) {
+        error = tool_error_message(result);
+        if (error.empty()) error = "action failed";
+    }
+    return {error, std::move(result)};
+}
+
+void SessionLoop::use_subgoal(const testing::ToolCall& call, Json& messages) {
+    const auto [text, id, error] = board_->apply(call.name, call.arguments);
+    Json args = call.arguments;
+    if (!id.empty()) args["id"] = id;
+    Json event{{"event", "subgoal"}, {"action", call.name}, {"args", args}};
+    if (!error.empty()) event["error"] = error;
+    log_line(session_.logger, "info",
+             error.empty() ? "subgoal updated " + call.name + " id " + id
+                           : "subgoal rejected " + call.name + ": " + error);
+    emit(event);
+    messages.push_back(assistant_message(call));
+    messages.push_back(Json{{"role", "tool"},
+                            {"name", call.name},
+                            {"content", (error.empty() ? text : error) + "\n\n" + board_->list_text()},
+                            {"isError", !error.empty()}});
+    if (!board_->open()) {
+        messages.push_back(Json{{"role", "user"},
+                                {"content",
+                                 "Subgoal tools are closed for this turn. Call exactly one game action. "
+                                 "Do not call wait or see."}});
+    }
+}
+
+std::string SessionLoop::instructions() const {
+    std::string text = session_.instructions;
+    const auto add = [&](const std::string& part) { text += (text.empty() ? "" : "\n\n") + part; };
+    if (session_.goal && !session_.goal->empty()) add("Your goal: " + *session_.goal);
+    if (session_.subgoals) add(kSubgoalInstructions);
+    if (session_.max_actions.value_or(1) > 1) {
+        add("You may call up to " + std::to_string(*session_.max_actions) +
+            " action tools in one reply. They run in the order you call them, so you can speak and then act.");
+    }
+    return text;
+}
+
+std::vector<testing::ToolCall> SessionLoop::decide(const Json& tools, const Json& messages, TokenUsage& usage) {
+    testing::ModelDecision decision;
+    try {
+        decision = model_->decide(instructions(), tools, messages);
+    } catch (const std::exception& ex) {
+        throw ModelRequestError(std::string("model request failed: ") + ex.what());
+    } catch (...) {
+        throw ModelRequestError("model request failed: unknown error");
+    }
     usage.prompt_tokens += decision.usage.prompt_tokens;
     usage.completion_tokens += decision.usage.completion_tokens;
-    if (on_usage_) on_usage_(decision.usage.prompt_tokens + decision.usage.completion_tokens);
-    if (!decision.call.arguments.is_object()) decision.call.arguments = Json::object();
-    return decision.call;
-}
-
-detail::ToolPayload SessionLoop::call_tool(const std::string& name, const Json& args) {
-    return client_.call_tool(name, args);
+    if (session_.on_usage) session_.on_usage(decision.usage.prompt_tokens + decision.usage.completion_tokens);
+    std::vector<testing::ToolCall> calls{std::move(decision.call)};
+    for (auto& call : decision.more) calls.push_back(std::move(call));
+    for (auto& call : calls) {
+        if (!call.arguments.is_object()) call.arguments = Json::object();
+    }
+    return calls;
 }
 
 void SessionLoop::emit(const Json& event) {
-    if (!on_event_) return;
-    on_event_(loop_event_to_agent_event(session_id_, event));
+    if (session_.on_event) session_.on_event(loop_event_to_agent_event(session_.session_id, event));
 }
 
 }  // namespace wsi
