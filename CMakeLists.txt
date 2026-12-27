@@ -30,10 +30,11 @@ endif()
 find_package(Threads REQUIRED)
 find_package(SQLite3 REQUIRED)
 if(NOT TARGET SQLite3::SQLite3)
-    add_library(SQLite3::SQLite3 UNKNOWN IMPORTED)
+    # Older CMake calls this target SQLite::SQLite3.
+    add_library(SQLite3::SQLite3 INTERFACE IMPORTED)
     set_target_properties(SQLite3::SQLite3 PROPERTIES
-        IMPORTED_LOCATION "${SQLITE3_LIBRARY}"
-        INTERFACE_INCLUDE_DIRECTORIES "${SQLITE3_INCLUDE_DIR}"
+        INTERFACE_LINK_LIBRARIES "${SQLite3_LIBRARIES}"
+        INTERFACE_INCLUDE_DIRECTORIES "${SQLite3_INCLUDE_DIRS}"
     )
 endif()
 find_package(OpenSSL REQUIRED)

@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include <sqlite3.h>

@@ -6,6 +6,7 @@
 #include "wsi/error.hpp"
 #include "wsi/protocol.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
