@@ -988,10 +988,10 @@ int main() {
             });
             Pawn pawn;
             auto agent = agents.start(pawn, wsi::StartOptions{
-                                                .player_id = id,
                                                 .memory = true,
                                                 .max_actions = 3,
                                                 .subgoals = false,
+                                                .player_id = id,
                                             });
             wsi::Json started;
             for (const auto& item : platform.received()) {
@@ -1030,7 +1030,7 @@ int main() {
             Pawn pawn;
             bool threw = false;
             try {
-                agents.start(pawn, wsi::StartOptions{.player_id = id, .max_actions = bad});
+                agents.start(pawn, wsi::StartOptions{.max_actions = bad, .player_id = id});
             } catch (const std::runtime_error& error) {
                 threw = std::string(error.what()) == "maxActions must be from 1 to 4";
             }
@@ -1059,7 +1059,7 @@ int main() {
             .platform_url = platform.url(),
         });
         Pawn pawn;
-        auto agent = agents.start(pawn, wsi::StartOptions{.player_id = id, .memory = true});
+        auto agent = agents.start(pawn, wsi::StartOptions{.memory = true, .player_id = id});
         const auto initial = agent.relationships();
         CHECK(initial.at("alex").about == "Alex");
         CHECK(initial.at("alex").affinity == 12);
