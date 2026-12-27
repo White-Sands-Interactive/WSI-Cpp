@@ -114,7 +114,7 @@ ParsedUrl parse_url(const std::string& url) {
 
 class Stream {
  public:
-    int fd = -1;
+    std::atomic<int> fd{-1};
     SSL* ssl = nullptr;
     SSL_CTX* ctx = nullptr;
     std::mutex write_mu;
@@ -457,16 +457,25 @@ struct WsClient::Impl {
     bool mask = true;
 };
 
-WsClient::WsClient() : impl_(std::make_unique<Impl>()) {}
+WsClient::WsClient() : impl_(std::make_shared<Impl>()) {}
+
+std::shared_ptr<WsClient::Impl> WsClient::current() const {
+    std::lock_guard lock(mu_);
+    return impl_;
+}
 WsClient::~WsClient() { abort(); }
 
 void WsClient::connect(const std::string& url) {
     abort();
-    impl_ = std::make_unique<Impl>();
+    auto impl = std::make_shared<Impl>();
+    {
+        std::lock_guard lock(mu_);
+        impl_ = impl;
+    }
     const ParsedUrl parsed = parse_url(url);
-    impl_->stream.fd = tcp_connect(parsed.host, parsed.port);
-    if (parsed.tls) tls_connect(impl_->stream, parsed.host);
-    impl_->stream.open = true;
+    impl->stream.fd = tcp_connect(parsed.host, parsed.port);
+    if (parsed.tls) tls_connect(impl->stream, parsed.host);
+    impl->stream.open = true;
     const std::string key = random_key();
     std::string host_header = parsed.host;
     if (!(parsed.tls && parsed.port == 443) && !(!parsed.tls && parsed.port == 80)) {
@@ -484,27 +493,28 @@ void WsClient::connect(const std::string& url) {
                                 "\r\n"
                                 "Sec-WebSocket-Version: 13\r\n\r\n";
     {
-        std::lock_guard lock(impl_->stream.write_mu);
-        impl_->stream.write_all(request.data(), request.size());
+        std::lock_guard lock(impl->stream.write_mu);
+        impl->stream.write_all(request.data(), request.size());
     }
-    const std::string headers = impl_->stream.read_http_headers();
+    const std::string headers = impl->stream.read_http_headers();
     if (headers.find("101") == std::string::npos) throw std::runtime_error("websocket upgrade was rejected");
     const std::string accept = header_value(headers, "Sec-WebSocket-Accept");
     if (accept != sha1_base64(key + kWsGuid)) throw std::runtime_error("websocket accept key did not match");
 }
 
-void WsClient::send_text(const std::string& text) { impl_->stream.send_frame(0x1, text, true); }
+void WsClient::send_text(const std::string& text) { current()->stream.send_frame(0x1, text, true); }
 
-std::optional<std::string> WsClient::read_text() { return impl_->stream.read_text(true); }
+std::optional<std::string> WsClient::read_text() { return current()->stream.read_text(true); }
 
-void WsClient::abort() {
-    if (impl_) impl_->stream.abort();
+void WsClient::abort() { current()->stream.abort(); }
+
+bool WsClient::is_open() const {
+    const auto impl = current();
+    return impl->stream.open && impl->stream.fd >= 0;
 }
 
-bool WsClient::is_open() const { return impl_ && impl_->stream.open && impl_->stream.fd >= 0; }
-
 struct WsServer::Impl {
-    int fd = -1;
+    std::atomic<int> fd{-1};
     int port = 0;
     std::atomic<bool> open{false};
     std::function<void(const std::shared_ptr<WsConnection>&)> on_connection;

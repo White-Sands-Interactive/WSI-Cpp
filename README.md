@@ -31,7 +31,7 @@ Set the platform key, then start one agent per character. The key belongs to the
 export WSI_PLATFORM_KEY=pk_...
 ```
 
-The SDK connects to `wss://api.whitesandsint.com`. That address is not read from the environment or from the command line.
+The SDK connects to `wss://api.whitesandsint.com`. To use another platform, set `AgentServerOptions::platform_url` in code. The address is not read from the environment or from the command line.
 
 ```cpp
 #include "wsi/agent_player.hpp"
@@ -139,7 +139,29 @@ result = ada.turn(wsi::TurnOptions{.timeout_ms = 30000, .signal = &signal});
 
 The default timeout is 60 seconds. Pass `signal` to abort the wait. Call `signal.abort()` and `turn()` throws that reason.
 
+`turn()` blocks. In a game loop, `request_turn` plays the turn without blocking and calls back once, with the result or the error `turn()` would have thrown. `handle.is_busy()` is true while a turn is being played.
+
+```cpp
+ada.request_turn([](const wsi::TurnOutcome& turn) {
+    if (turn.ok()) std::cout << turn.result->action << "\n";
+});
+```
+
 `handle.stop()` ends that session. `agents.close()`, also run by the destructor, stops every session on the server. The platform process keeps running.
+
+`agents.interrupt()` closes the platform socket from any thread, for good. A `start()` that is waiting throws. A `turn()` that is waiting keeps waiting, and sessions stay until `close()`.
+
+### Game thread
+
+`see()` and the player's actions run on the SDK's threads. When they touch objects that belong to one thread, set `invoke_on` to queue them there. `request_turn` callbacks go the same way.
+
+```cpp
+wsi::AgentServer agents(wsi::AgentServerOptions{
+    .invoke_on = [&](std::function<void()> task) { frame_tasks.push(std::move(task)); },
+});
+```
+
+The thread that runs those tasks must not block on `turn()`, because the turn needs it to run `see()`. Use `request_turn` there. Any thread may call `stop()` and `close()`.
 
 ### Errors
 
@@ -149,10 +171,10 @@ The default timeout is 60 seconds. Pass `signal` to abort the wait. Call `signal
 | `ProtocolVersionError` | This SDK and the platform disagree on the protocol |
 | `TurnFailedError` | The action and the retry both failed. `error.attempts()` lists both calls |
 | `TurnTimeoutError` | The platform did not finish within `timeout_ms` |
-| `ConnectionLostError` | The socket dropped and the session could not be resumed |
+| `ConnectionLostError` | The SDK stopped trying to reconnect. Every session has ended |
 | `SessionEndedError` | The platform ended the session. The turn in flight and every later `turn()` throw it. Start a new session to keep playing. A local `stop()` is not this error |
 
-The SDK reconnects with backoff. A disconnected session can be resumed for 30 seconds. If the platform refuses that resume, or sends `session_stopped` while the session is still open, the turn in flight and every later `turn()` throw `SessionEndedError` and listeners receive `sessionEnded`. A refused resume ends that session only. The connection stays up and does not open another socket for it.
+The SDK reconnects with backoff. A disconnected session can be resumed for 30 seconds. If the platform refuses that resume, or sends `session_stopped` while the session is still open, the turn in flight and every later `turn()` throw `SessionEndedError` and listeners receive `sessionEnded`. A refused resume ends that session only. The connection stays up and does not open another socket for it. After 8 failed attempts, or a login the platform refuses, the SDK stops trying and emits `connectionLost`.
 
 ### Several characters
 
@@ -183,14 +205,15 @@ The game decides whose turn it is by calling `turn()` on that handle.
 | `sessionEnded` | `session_id` and `error`, the raw platform text. Empty when the platform sent none |
 | `disconnected` | none. No `session_id` |
 | `reconnected` | none. No `session_id` |
+| `connectionLost` | `error`. No `session_id`. The SDK stopped trying to reconnect, and every session has ended |
 
-`disconnected` and `reconnected` are connection events. They are delivered to `agents.on` only.
+`disconnected`, `reconnected`, and `connectionLost` are connection events. They are delivered to `agents.on` only.
 
 ### Action history
 
 Every `start()` records that character's calls in one SQLite file, `.wsi/agent-memory.sqlite` in the process's current directory. The directory is created on the first `start()`. Deleting it is safe. The next start creates it again.
 
-The next `see()` view includes `done`, oldest first, up to the last 50 calls for that session:
+The next `see()` view includes `done`, oldest first, with the last 50 calls for that session:
 
 ```json
 {
@@ -216,9 +239,9 @@ wsi::AgentServer agents(wsi::AgentServerOptions{.memory_path = "saves/agents.sql
 
 `goal` is added to the model prompt for that character. `instructions` on `start()` is appended to the default prompt. `instructions` on `AgentServer` replaces the default prompt for every character on that server. `own_instructions = true` sends only the `instructions` passed to that `start()`. The default prompt and the server prompt are left out.
 
-`max_actions` is how many game actions one turn may play: 1, 2, 3, or 4. Leave it unset and the platform plays one. Any other value throws before the socket opens. The SDK does not play the extra actions. When the platform sends `steps`, `TurnResult::steps` lists each game action. A subgoal call is not a step. When `steps` is absent, the field is empty.
+`max_actions` is how many game actions one turn may play: 1, 2, 3, or 4. Leave it unset and the platform plays one. Any other value throws before the socket opens. When the platform sends `steps`, `TurnResult::steps` lists each game action. A subgoal call is not a step. When `steps` is absent, the field is empty.
 
-`subgoals = false` tells the platform to drop `add_subgoal`, `update_subgoal`, and `complete_subgoal`. The platform owns those tools. The SDK only forwards the flag on the live `start_session` and emits a `subgoal` event when the platform reports one. The offline loop still runs its own board so a test can see subgoals without a socket. That board is not this flag.
+`subgoals = false` tells the platform to drop `add_subgoal`, `update_subgoal`, and `complete_subgoal`. The platform owns those tools. The SDK only forwards the flag on the live `start_session` and emits a `subgoal` event when the platform reports one. The offline loop follows the same flag with its own board. `handle.subgoals()` returns the active ones, each with `id`, `objective`, and `progress`.
 
 ### Testing without a platform
 
@@ -235,7 +258,7 @@ wsi::AgentServer agents(wsi::AgentServerOptions{
 });
 ```
 
-When the script runs out, the stand-in model calls `wait`, which is not an action, so the turn fails.
+When the script runs out, the stand-in model calls `wait`, which is not an action, so the turn fails. `create_test_platform_decisions` takes one list of calls per model decision, so a list with several game actions plays them in one turn, up to `max_actions`. The subgoal tools work in a script too, and are not a move. Pass a `wsi::testing::Model` to choose actions in code.
 
 ### Where each piece runs
 
@@ -272,7 +295,7 @@ Messages on the socket use the same camelCase fields as the other SDKs (`session
 | `examples/forest.cpp` | Two villagers, bound methods |
 | `examples/courier.cpp` | An integer argument and a goal |
 | `examples/ferry.cpp` | One passenger chosen each turn |
-| `tests/agent_player_test.cpp` | The same cases as the other SDKs |
+| `tests` | The same cases as the other SDKs |
 
 ```sh
 cmake -S . -B build

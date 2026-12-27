@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -47,7 +48,10 @@ class WsClient {
 
  private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> current() const;
+
+    mutable std::mutex mu_;
+    std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace wsi::net

@@ -6,10 +6,13 @@
 #include "turn_gate.hpp"
 #include "uuid.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <condition_variable>
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -18,6 +21,7 @@ namespace wsi {
 namespace {
 
 constexpr int kDefaultTurnTimeoutMs = 60000;
+constexpr std::size_t kMaxSubgoalNotes = 5;
 
 std::string trim_copy(std::string value) {
     auto space = [](unsigned char c) { return std::isspace(c) != 0; };
@@ -141,6 +145,32 @@ Relationship relationship_from_ack(const Json& item) {
     relationship.label = item.value("label", "");
     if (item.contains("note") && item.at("note").is_string()) relationship.note = item.at("note").get<std::string>();
     return relationship;
+}
+
+struct SubgoalList {
+    mutable std::mutex mu;
+    std::vector<Subgoal> items;
+};
+
+/// Keep the handle's list in step with the platform's subgoal board.
+void apply_subgoal(SubgoalList& list, const AgentEvent& event) {
+    if (event.error || !event.args) return;
+    const std::string id = arg_string(*event.args, "id");
+    if (id.empty()) return;
+    std::lock_guard lock(list.mu);
+    if (event.action == "add_subgoal") {
+        list.items.push_back(Subgoal{id, trim_copy(arg_string(*event.args, "objective")), {}});
+        return;
+    }
+    const auto found =
+        std::find_if(list.items.begin(), list.items.end(), [&](const Subgoal& subgoal) { return subgoal.id == id; });
+    if (found == list.items.end()) return;
+    if (event.action == "complete_subgoal") {
+        list.items.erase(found);
+    } else if (event.action == "update_subgoal") {
+        found->progress.push_back(trim_copy(arg_string(*event.args, "progress")));
+        if (found->progress.size() > kMaxSubgoalNotes) found->progress.erase(found->progress.begin());
+    }
 }
 
 TurnReport turn_report_from_wire(const Json& data) {
@@ -303,6 +333,13 @@ struct AgentServer::State : std::enable_shared_from_this<State> {
         std::vector<std::pair<int, EventListener>> listeners;
         bool platform_memory = false;
         std::shared_ptr<RelationshipBook> relationships;
+        std::shared_ptr<SubgoalList> subgoals;
+    };
+
+    /// A request_turn() whose callback has not been delivered yet.
+    struct Request {
+        std::string session_id;
+        std::thread::id thread;
     };
 
     std::string key;
@@ -317,7 +354,12 @@ struct AgentServer::State : std::enable_shared_from_this<State> {
     std::shared_ptr<SessionMemory> memory;
     std::mutex mu;
     std::unordered_map<std::string, std::shared_ptr<Session>> sessions;
-    std::unordered_map<std::string, std::string> ended;
+    /// Sessions that ended without stop(), with the error turn() throws.
+    std::unordered_map<std::string, std::exception_ptr> ended;
+    Executor invoke_on;
+    std::mutex requests_mu;
+    std::condition_variable requests_cv;
+    std::vector<std::shared_ptr<Request>> requests;
     int next_listener = 1;
     std::vector<std::pair<int, EventListener>> listeners;
     bool started = false;
@@ -327,9 +369,13 @@ struct AgentServer::State : std::enable_shared_from_this<State> {
     void emit(const AgentEvent& event);
     void stop_session(const std::string& session_id);
     void end_session(const std::string& session_id, const std::string& raw_error);
+    void lose_connection(const std::string& reason);
+    void drop_session(const std::shared_ptr<Session>& session, std::exception_ptr error);
+    std::shared_ptr<Session> take_session(const std::string& session_id, std::exception_ptr error);
+    std::shared_ptr<Session> session_for_turn(const std::string& session_id);
+    void wait_for_requests(const std::string& session_id = {});
     std::shared_ptr<SessionMemory> action_memory();
     void on_envelope(const Json& envelope);
-    void on_connection_error(std::exception_ptr error);
     std::vector<std::pair<std::string, std::string>> resumable();
 };
 
@@ -338,6 +384,7 @@ struct AgentHandle::Access {
     std::string session_id;
     bool platform_memory = false;
     std::shared_ptr<RelationshipBook> relationships;
+    std::shared_ptr<SubgoalList> subgoals;
 };
 
 void AgentServer::State::ensure_connected() {
@@ -358,9 +405,17 @@ void AgentServer::State::ensure_connected() {
             event.type = "reconnected";
             self->emit(event);
         },
-        [self](std::exception_ptr error) { self->on_connection_error(std::move(error)); },
+        [self](std::exception_ptr error) {
+            try {
+                std::rethrow_exception(error);
+            } catch (const std::exception& ex) {
+                log_line(self->logger, "error", ex.what());
+            } catch (...) {
+            }
+        },
         [self] { return self->resumable(); },
-        [self](const std::string& session_id, const std::string& message) { self->end_session(session_id, message); });
+        [self](const std::string& session_id, const std::string& message) { self->end_session(session_id, message); },
+        [self](const std::string& reason) { self->lose_connection(reason); });
     {
         std::lock_guard lock(mu);
         connection = next;
@@ -370,6 +425,15 @@ void AgentServer::State::ensure_connected() {
 }
 
 void AgentServer::State::emit(const AgentEvent& event) {
+    if (event.type == "subgoal" && event.session_id) {
+        std::shared_ptr<SubgoalList> subgoals;
+        {
+            std::lock_guard lock(mu);
+            auto found = sessions.find(*event.session_id);
+            if (found != sessions.end()) subgoals = found->second->subgoals;
+        }
+        if (subgoals) apply_subgoal(*subgoals, event);
+    }
     std::vector<EventListener> server_listeners;
     std::shared_ptr<Session> session;
     {
@@ -381,7 +445,7 @@ void AgentServer::State::emit(const AgentEvent& event) {
         }
     }
     for (const auto& listener : server_listeners) listener(event);
-    if (event.type == "disconnected" || event.type == "reconnected" || !event.session_id || !session) return;
+    if (!session) return;
     std::vector<EventListener> session_listeners;
     {
         std::lock_guard lock(session->listener_mu);
@@ -395,9 +459,14 @@ void AgentServer::State::stop_session(const std::string& session_id) {
     {
         std::lock_guard lock(mu);
         auto found = sessions.find(session_id);
-        if (found == sessions.end()) return;
-        session = found->second;
-        sessions.erase(found);
+        if (found != sessions.end()) {
+            session = found->second;
+            sessions.erase(found);
+        }
+    }
+    if (!session) {
+        wait_for_requests(session_id);
+        return;
     }
     if (inline_platform) inline_platform->prepare_stop(session_id);
     session->gate->reset();
@@ -405,14 +474,15 @@ void AgentServer::State::stop_session(const std::string& session_id) {
         inline_platform->stop_session(session_id);
     } else if (connection) {
         try {
-            connection->begin_wait(session_id, "stop");
+            const auto stopped = connection->begin_wait(session_id, "stop");
             connection->send(Json{{"type", "stop_session"}, {"sessionId", session_id}});
-            connection->wait(session_id, "stop");
+            connection->wait(stopped);
         } catch (...) {
             connection->cancel_wait(session_id, "stop");
         }
     }
     session->server->close();
+    wait_for_requests(session_id);
     std::shared_ptr<SessionMemory> store;
     {
         std::lock_guard lock(mu);
@@ -422,18 +492,11 @@ void AgentServer::State::stop_session(const std::string& session_id) {
 }
 
 void AgentServer::State::end_session(const std::string& session_id, const std::string& raw_error) {
-    std::shared_ptr<Session> session;
-    std::string message;
-    {
-        std::lock_guard lock(mu);
-        auto found = sessions.find(session_id);
-        if (found == sessions.end()) return;
-        session = found->second;
-        sessions.erase(found);
-        message = raw_error.empty() ? "The platform ended this session"
-                                     : "The platform ended this session: " + raw_error;
-        ended[session_id] = message;
-    }
+    const std::string message = raw_error.empty() ? "The platform ended this session"
+                                                  : "The platform ended this session: " + raw_error;
+    const auto error = std::make_exception_ptr(SessionEndedError(message));
+    const auto session = take_session(session_id, error);
+    if (!session) return;
     log_line(logger, "warn", session->name + ": " + message);
     AgentEvent event;
     event.type = "sessionEnded";
@@ -451,8 +514,57 @@ void AgentServer::State::end_session(const std::string& session_id, const std::s
         for (const auto& [id, listener] : session->listeners) session_listeners.push_back(listener);
     }
     for (const auto& listener : session_listeners) listener(event);
-    session->gate->fail_turn(std::make_exception_ptr(SessionEndedError(message)));
-    session->gate->reset();
+    drop_session(session, error);
+}
+
+/// Reconnecting stopped for good, so no session on this connection can go on.
+void AgentServer::State::lose_connection(const std::string& reason) {
+    const auto error = std::make_exception_ptr(ConnectionLostError("Connection to the platform was lost: " + reason));
+    for (const auto& [session_id, token] : resumable()) {
+        if (const auto session = take_session(session_id, error)) drop_session(session, error);
+    }
+    AgentEvent event;
+    event.type = "connectionLost";
+    event.error = reason;
+    emit(event);
+}
+
+/// Remove a session that ended on its own. Every later turn() throws `error`. Null when it was already gone.
+std::shared_ptr<AgentServer::State::Session> AgentServer::State::take_session(const std::string& session_id,
+                                                                              std::exception_ptr error) {
+    std::lock_guard lock(mu);
+    auto found = sessions.find(session_id);
+    if (found == sessions.end()) return nullptr;
+    auto session = found->second;
+    sessions.erase(found);
+    ended[session_id] = std::move(error);
+    return session;
+}
+
+std::shared_ptr<AgentServer::State::Session> AgentServer::State::session_for_turn(const std::string& session_id) {
+    std::lock_guard lock(mu);
+    auto found = sessions.find(session_id);
+    if (found != sessions.end()) return found->second;
+    auto gone = ended.find(session_id);
+    if (gone != ended.end()) std::rethrow_exception(gone->second);
+    throw std::runtime_error("Unknown session " + session_id);
+}
+
+/// Wait until every request_turn() callback was delivered, except one that is running on this thread.
+/// An empty id waits for every session.
+void AgentServer::State::wait_for_requests(const std::string& session_id) {
+    std::unique_lock lock(requests_mu);
+    requests_cv.wait(lock, [&] {
+        return std::none_of(requests.begin(), requests.end(), [&](const auto& request) {
+            return (session_id.empty() || request->session_id == session_id) &&
+                   request->thread != std::this_thread::get_id();
+        });
+    });
+}
+
+/// Fail the turn in flight and free what the session held.
+void AgentServer::State::drop_session(const std::shared_ptr<Session>& session, std::exception_ptr error) {
+    session->gate->end(std::move(error));
     try {
         session->server->close();
     } catch (...) {
@@ -462,7 +574,7 @@ void AgentServer::State::end_session(const std::string& session_id, const std::s
         std::lock_guard lock(mu);
         store = memory;
     }
-    if (store) store->forget(session_id);
+    if (store) store->forget(session->id);
 }
 
 std::shared_ptr<SessionMemory> AgentServer::State::action_memory() {
@@ -525,27 +637,6 @@ void AgentServer::State::on_envelope(const Json& envelope) {
     if (type == "error") log_line(logger, "error", envelope.value("message", ""));
 }
 
-void AgentServer::State::on_connection_error(std::exception_ptr error) {
-    try {
-        std::rethrow_exception(error);
-    } catch (const std::exception& ex) {
-        log_line(logger, "error", ex.what());
-    } catch (...) {
-    }
-    try {
-        std::rethrow_exception(error);
-    } catch (const ConnectionLostError& ex) {
-        std::vector<std::shared_ptr<Session>> open;
-        {
-            std::lock_guard lock(mu);
-            for (const auto& [id, session] : sessions) open.push_back(session);
-        }
-        auto lost = std::make_exception_ptr(ex);
-        for (const auto& session : open) session->gate->fail_turn(lost);
-    } catch (...) {
-    }
-}
-
 std::vector<std::pair<std::string, std::string>> AgentServer::State::resumable() {
     std::lock_guard lock(mu);
     std::vector<std::pair<std::string, std::string>> open;
@@ -568,6 +659,7 @@ AgentServer::AgentServer(AgentServerOptions options) {
     state_->url = options.platform_url && !options.platform_url->empty() ? *options.platform_url : std::string(kPlatformUrl);
     state_->instructions = std::move(options.instructions);
     state_->turn_timeout_ms = options.turn_timeout_ms;
+    state_->invoke_on = std::move(options.invoke_on);
     state_->logger = std::move(options.logger);
     state_->memory_enabled = options.memory;
     state_->memory_path = std::move(options.memory_path);
@@ -597,8 +689,8 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
     if (options.max_actions && (*options.max_actions < 1 || *options.max_actions > 4)) {
         throw std::runtime_error("maxActions must be from 1 to 4");
     }
-    state_->ensure_connected();
     const std::string player_id = require_player_id(options.player_id, state_->inline_platform == nullptr);
+    state_->ensure_connected();
     ReflectedPlayer reflected = player.reflect();
     const std::string session_id = uuid_v4();
     const std::string session_token = uuid_v4();
@@ -613,7 +705,7 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
     }
     const Json tools = reflected.tools;
     auto server = std::make_shared<detail::SessionMcpServer>(std::move(reflected), gate, "agent-player:" + player_name,
-                                                            std::move(actions));
+                                                            std::move(actions), state_->invoke_on);
     auto session = std::make_shared<State::Session>();
     session->id = session_id;
     session->token = session_token;
@@ -622,6 +714,7 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
     session->server = server;
     session->platform_memory = options.memory;
     session->relationships = std::make_shared<RelationshipBook>();
+    session->subgoals = std::make_shared<SubgoalList>();
     const std::string prompt = join_instructions(state_->instructions, options.instructions, options.own_instructions);
 
     if (state_->inline_platform) {
@@ -644,6 +737,8 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
         request.on_usage = {};
         request.logger = state_->logger;
         request.transport = client_transport;
+        request.max_actions = options.max_actions;
+        request.subgoals = options.subgoals;
         try {
             state_->inline_platform->start_session(request);
         } catch (...) {
@@ -660,7 +755,7 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
             state_->sessions.emplace(session_id, session);
         }
         try {
-            state_->connection->begin_wait(session_id, "start");
+            const auto started = state_->connection->begin_wait(session_id, "start");
             Json body = Json{{"type", "start_session"}, {"sessionId", session_id}, {"sessionToken", session_token},
                              {"name", player_name},     {"tools", tools},           {"instructions", prompt},
                              {"playerId", player_id}};
@@ -669,7 +764,7 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
             if (options.max_actions) body["maxActions"] = *options.max_actions;
             if (!options.subgoals) body["subgoals"] = false;
             state_->connection->send(body);
-            state_->connection->wait(session_id, "start");
+            state_->connection->wait(started);
         } catch (...) {
             state_->stop_session(session_id);
             throw;
@@ -683,6 +778,7 @@ AgentHandle AgentServer::start(Player& player, const StartOptions& options) {
     handle.state_->session_id = session_id;
     handle.state_->platform_memory = options.memory;
     handle.state_->relationships = session->relationships;
+    handle.state_->subgoals = session->subgoals;
     return handle;
 }
 
@@ -728,6 +824,7 @@ void AgentServer::close() {
             for (const auto& [id, session] : state->sessions) ids.push_back(id);
         }
         for (const auto& id : ids) state->stop_session(id);
+        state->wait_for_requests();
         if (state->inline_platform) {
             try {
                 state->inline_platform->close();
@@ -754,23 +851,9 @@ void AgentServer::close() {
 
 const std::string& AgentHandle::session_id() const { return session_id_; }
 
-TurnResult AgentHandle::turn(const TurnOptions& options) {
-    if (!state_) throw std::runtime_error("Unknown session " + session_id_);
-    auto server = state_->server.lock();
-    if (!server) throw std::runtime_error("Unknown session " + session_id_);
-    std::shared_ptr<AgentServer::State::Session> session;
-    {
-        std::lock_guard lock(server->mu);
-        auto found = server->sessions.find(session_id_);
-        if (found == server->sessions.end()) {
-            auto ended = server->ended.find(session_id_);
-            if (ended != server->ended.end()) throw SessionEndedError(ended->second);
-            throw std::runtime_error("Unknown session " + session_id_);
-        }
-        session = found->second;
-    }
-    const int timeout = options.timeout_ms.value_or(server->turn_timeout_ms.value_or(kDefaultTurnTimeoutMs));
-    const TurnReport report = session->gate->run_turn(timeout, options.signal);
+namespace {
+
+TurnResult turn_result(const TurnReport& report) {
     if (!report.ok) {
         if (report.connection_lost) {
             throw ConnectionLostError(report.error.value_or("Connection to the platform was lost"));
@@ -783,8 +866,93 @@ TurnResult AgentHandle::turn(const TurnOptions& options) {
     result.result = report.result.value_or(Json(nullptr));
     result.attempts = report.attempts == 0 ? 1 : report.attempts;
     result.usage = report.usage.value_or(TokenUsage{});
-    if (report.steps) result.steps = report.steps;
+    result.steps = report.steps;
     return result;
+}
+
+}  // namespace
+
+TurnResult AgentHandle::turn(const TurnOptions& options) {
+    auto server = state_ ? state_->server.lock() : nullptr;
+    if (!server) throw std::runtime_error("Unknown session " + session_id_);
+    const auto session = server->session_for_turn(session_id_);
+    const int timeout = options.timeout_ms.value_or(server->turn_timeout_ms.value_or(kDefaultTurnTimeoutMs));
+    return turn_result(session->gate->run_turn(timeout, options.signal));
+}
+
+void AgentHandle::request_turn(std::function<void(const TurnOutcome&)> done, const TurnOptions& options) {
+    using Session = AgentServer::State::Session;
+    auto server = state_ ? state_->server.lock() : nullptr;
+    std::shared_ptr<Session> session;
+    std::exception_ptr refused;
+    try {
+        if (!server) throw std::runtime_error("Unknown session " + session_id_);
+        session = server->session_for_turn(session_id_);
+        // Begin here, so is_busy() is true as soon as this returns.
+        session->gate->begin_turn(options.signal);
+    } catch (...) {
+        refused = std::current_exception();
+    }
+    const int timeout =
+        options.timeout_ms.value_or(server ? server->turn_timeout_ms.value_or(kDefaultTurnTimeoutMs) : 0);
+    auto request = std::make_shared<AgentServer::State::Request>();
+    request->session_id = session_id_;
+    if (server) {
+        std::lock_guard lock(server->requests_mu);
+        server->requests.push_back(request);
+    }
+    std::thread([server, session, request, refused, timeout, signal = options.signal, done = std::move(done)] {
+        if (server) {
+            std::lock_guard lock(server->requests_mu);
+            request->thread = std::this_thread::get_id();
+        }
+        TurnOutcome outcome;
+        outcome.error = refused;
+        if (!refused) {
+            try {
+                outcome.result = turn_result(session->gate->await_turn(timeout, signal));
+            } catch (...) {
+                outcome.error = std::current_exception();
+            }
+        }
+        try {
+            if (server && server->invoke_on) {
+                server->invoke_on([done, outcome] { done(outcome); });
+            } else {
+                done(outcome);
+            }
+        } catch (...) {
+            // The callback belongs to the game. There is nobody here to hand its error to.
+        }
+        if (!server) return;
+        std::lock_guard lock(server->requests_mu);
+        std::erase(server->requests, request);
+        server->requests_cv.notify_all();
+    }).detach();
+}
+
+bool AgentHandle::is_busy() const {
+    auto server = state_ ? state_->server.lock() : nullptr;
+    if (!server) return false;
+    std::shared_ptr<AgentServer::State::Session> session;
+    {
+        std::lock_guard lock(server->mu);
+        auto found = server->sessions.find(session_id_);
+        if (found == server->sessions.end()) return false;
+        session = found->second;
+    }
+    return session->gate->busy();
+}
+
+std::vector<Subgoal> AgentHandle::subgoals() const {
+    auto server = state_ ? state_->server.lock() : nullptr;
+    if (!server) return {};
+    {
+        std::lock_guard lock(server->mu);
+        if (server->sessions.find(session_id_) == server->sessions.end()) return {};
+    }
+    std::lock_guard lock(state_->subgoals->mu);
+    return state_->subgoals->items;
 }
 
 void AgentHandle::observe(const std::string& text, const std::string& about) {

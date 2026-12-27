@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(wsi-agent-player VERSION 1.0.0 LANGUAGES CXX)
+project(wsi-agent-player VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -76,6 +76,12 @@ target_link_libraries(wsi_agent_player_tests PRIVATE wsi_agent_player)
 target_include_directories(wsi_agent_player_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(wsi_agent_player_tests PRIVATE -Wall -Wextra -Wpedantic)
 
+add_executable(wsi_core_parity_tests tests/core_parity_test.cpp)
+target_link_libraries(wsi_core_parity_tests PRIVATE wsi_agent_player)
+target_include_directories(wsi_core_parity_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(wsi_core_parity_tests PRIVATE WSI_PACKAGE_VERSION="${PROJECT_VERSION}")
+target_compile_options(wsi_core_parity_tests PRIVATE -Wall -Wextra -Wpedantic)
+
 add_executable(wsi_forest examples/forest.cpp)
 target_link_libraries(wsi_forest PRIVATE wsi_agent_player)
 
@@ -87,6 +93,7 @@ target_link_libraries(wsi_ferry PRIVATE wsi_agent_player)
 
 enable_testing()
 add_test(NAME agent_player COMMAND wsi_agent_player_tests)
+add_test(NAME core_parity COMMAND wsi_core_parity_tests)
 add_test(NAME forest COMMAND wsi_forest)
 add_test(NAME courier COMMAND wsi_courier)
 add_test(NAME ferry COMMAND wsi_ferry)

@@ -118,7 +118,7 @@ class SessionActionLog {
 class SessionMcpServer {
  public:
     SessionMcpServer(ReflectedPlayer player, std::shared_ptr<TurnGate> gate, std::string name,
-                     std::shared_ptr<SessionActionLog> actions);
+                     std::shared_ptr<SessionActionLog> actions, Executor invoke_on = {});
     ~SessionMcpServer();
 
     void connect(const std::shared_ptr<MessageTransport>& transport);
@@ -130,6 +130,7 @@ class SessionMcpServer {
     Json initialize(const Json& params) const;
     Json call_tool(const Json& params);
     Json viewed();
+    Json invoke(const std::function<Json(const Json&)>& method, const Json& args);
     void reply(const Json& id, const Json& result);
     void send(const Json& message);
 
@@ -141,6 +142,9 @@ class SessionMcpServer {
     std::mutex mu_;
     std::condition_variable cv_;
     std::vector<Json> queue_;
+    Executor invoke_on_;
+    struct Invocation;
+    std::shared_ptr<Invocation> running_;
     bool closed_ = false;
     std::thread thread_;
 };

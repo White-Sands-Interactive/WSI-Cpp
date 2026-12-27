@@ -9,20 +9,23 @@ namespace {
 
 class ScriptedModel : public Model {
  public:
-    explicit ScriptedModel(std::vector<ToolCall> script) : script_(std::move(script)) {}
+    explicit ScriptedModel(std::vector<std::vector<ToolCall>> script) : script_(std::move(script)) {}
 
     ModelDecision decide(const std::string&, const Json&, const Json&) override {
         std::lock_guard lock(mu_);
-        ToolCall next{"wait", Json::object()};
-        if (index_ < script_.size()) next = script_[index_];
+        ModelDecision decision{ToolCall{"wait", Json::object()}, TokenUsage{1, 1}};
+        if (index_ < script_.size() && !script_[index_].empty()) {
+            const auto& calls = script_[index_];
+            decision.call = calls.front();
+            decision.more.assign(calls.begin() + 1, calls.end());
+        }
         ++index_;
-        if (!next.arguments.is_object()) next.arguments = Json::object();
-        return ModelDecision{std::move(next), TokenUsage{1, 1}};
+        return decision;
     }
 
  private:
     std::mutex mu_;
-    std::vector<ToolCall> script_;
+    std::vector<std::vector<ToolCall>> script_;
     std::size_t index_ = 0;
 };
 
@@ -31,9 +34,7 @@ class TestPlatform : public InlinePlatform {
     explicit TestPlatform(std::shared_ptr<Model> model) : model_(std::move(model)) {}
 
     void start_session(const StartSession& session) override {
-        auto loop = std::make_shared<SessionLoop>(session.session_id, session.transport, session.instructions, session.goal,
-                                                  model_, session.logger, session.on_turn_result, session.on_event,
-                                                  session.on_usage);
+        auto loop = std::make_shared<SessionLoop>(session, model_);
         {
             std::lock_guard lock(mu_);
             loops_[session.session_id] = loop;
@@ -87,7 +88,13 @@ class TestPlatform : public InlinePlatform {
 }  // namespace
 
 std::shared_ptr<InlinePlatform> create_test_platform(std::vector<ToolCall> script) {
-    return create_test_platform(std::make_shared<ScriptedModel>(std::move(script)));
+    std::vector<std::vector<ToolCall>> decisions;
+    for (auto& call : script) decisions.push_back({std::move(call)});
+    return create_test_platform_decisions(std::move(decisions));
+}
+
+std::shared_ptr<InlinePlatform> create_test_platform_decisions(std::vector<std::vector<ToolCall>> decisions) {
+    return create_test_platform(std::make_shared<ScriptedModel>(std::move(decisions)));
 }
 
 std::shared_ptr<InlinePlatform> create_test_platform(std::shared_ptr<Model> model) {
