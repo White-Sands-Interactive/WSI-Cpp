@@ -2,7 +2,7 @@
 
 The library starts a remote game agent from a player class. The game calls `start` and `turn`. The SDK publishes that class as tools. The model runs on the platform, so the game process never holds the model key.
 
-This is the C++ port of [`@whitesands/agent-player`](https://github.com/White-Sands-Interactive/WSI-Node), `whitesands.agent_player`, and `WhiteSands.AgentPlayer`. All four speak protocol version 1.
+This is the C++ port of [`@whitesands/agent-player`](https://github.com/White-Sands-Interactive/WSI-Node), `whitesands.agent_player`, `WhiteSands.AgentPlayer`, and the Luau SDK. All five speak protocol version 1.
 
 The library also provides:
 
@@ -331,6 +331,12 @@ wsi::AgentServer agents(wsi::AgentServerOptions{.logger = logger});
 `wsi/protocol.hpp` exports the wire constants and `kProtocolVersion`. The Node SDK's copy is `src/protocol.ts`. The Python SDK's copy is `whitesands.agent_player.protocol`. The C# SDK's copy is `WhiteSands.AgentPlayer.Protocol`. A change to the wire format has to land in every place. Game code uses `AgentServer` and does not include the protocol header.
 
 Messages on the socket use the same camelCase fields as the other SDKs (`sessionId`, `promptTokens`, `inputSchema`). The C++ API uses snake_case (`session_id`, `prompt_tokens`).
+
+### Differences from the other SDKs
+
+- Actions are registered with `bind`, because C++ cannot list a class's methods at run time.
+- `World` runs from `world.update()`, because there is no event loop to run on.
+- There is no Windows build. The WebSocket client uses POSIX sockets.
 
 ## This repository
 
